@@ -44,6 +44,50 @@ flowchart LR
 
 The container gets the sealed questions, never their labels; the keeper scores the answers itself.
 
+## Changes in 0.4.0
+
+A release candidate with the stages of gatedtrain's self-rewriting campaigns. It needs gatedtrain 0.8
+(`gatedtrain>=0.8,<0.9`: campaigns and the keeper's chain head). The project pipeline (`pipeline.yaml`) and its stages
+work as in 0.2.0, apart from the generator hash below.
+
+- **Campaign rounds.** The round pipeline `campaign-round.yaml` (see [Campaign rounds](#campaign-rounds)) and six new
+  stages: `gsm8k_split_dev` (a dev set for error analysis, never trained on), `gsm8k_find_weaknesses` (the dev-set
+  failure report, one GPU job), `gsm8k_build_targeted_train_set` (a training mix weighted towards the weakest
+  groups), `gsm8k_update_lora` (a LoRA update merged into full weights), `gsm8k_use_chain_head` (the round's base: the
+  keeper's chain head) and `gsm8k_empty_replay`. `gsm8k_smoke` takes the profile `lora_smoke`.
+- **Regression sets.** Pointers only (`scenario.REGRESSION_SETS`, default `mmlu-test-mc4`), the converter
+  `gatedtrain-pack-text-gsm8k-regression` and the scorer `mc_letter` (see [Regression sets](#regression-sets)). A
+  converted multiple-choice item starts with the line `[gatedtrain-mc4]`, which makes the batch generator use its
+  letter prompt: a pack-level workaround until the keeper has a per-set prompt. `gatedtrain-pack-text-gsm8k-data`
+  refuses a question that starts with that line.
+- **The generator hash differs from the 0.1.0 and the 0.2.0 generators.** `generate_vllm.py` gained the sentinel
+  branch, so a registration made with this release names another generator hash than one made with 0.1.0 or 0.2.0.
+  The math prompts are byte for byte those of 0.1.0 and 0.2.0 (a test records their hash).
+- **The runtime lock now contains `peft` 0.21.2** (for `gsm8k_update_lora`; no other pin changed). `smoke` and
+  `train` refuse a runtime directory whose `uv.lock` is not the pack's, so rebuild every existing training runtime
+  venv from the new lock, for full-parameter projects too: copy `runtime/pyproject.toml` and `runtime/uv.lock` again
+  and run `uv sync --frozen` as in [Preparing the host](#preparing-the-host-the-owner-no-sudo). The keeper's eval
+  lock and the CUDA image are unchanged.
+- **`campaign create --start-model DIR`** must name a directory holding exactly the six deployable files, not a
+  Hugging Face download directory (see [Campaign rounds](#campaign-rounds)).
+
+Known limits of this release:
+
+- A round trains without replay: replay from the regression sets is not wired (the round gets the empty replay
+  record).
+- The campaign path is not yet run on a GPU: LoRA training with TRL GRPO and colocated vLLM, the merge on the real
+  model, the keeper's inference on a merged model and a whole campaign are tested on the CPU only, with fake
+  containers and a fake vLLM. A GPU smoke of the LoRA path comes first.
+- The LoRA settings (rank 16, alpha 32, all seven projections, learning rate 5e-5) are not measured: common practice
+  as the author recalls it, not tuned for this task.
+- A merged candidate is written in float32, like the full-parameter cut: about 2.4 GB per round for Qwen3-0.6B
+  (inferred from the dtype, not measured), and every round's job output must stay on disk while the campaign runs.
+- This release's greedy determinism is not probed: the probe in [Decoding](#decoding) ran the 0.2.0 generator on the
+  base and a full-parameter trained model; the letter prompt, LoRA-merged models and the dev generation job's runtime
+  venv were not probed.
+- The default regression set is not verified: its licence, row count and source hash (`archive_sha256`, for the
+  owner to record) are the author's recollection.
+
 ## Changes in 0.3.0
 
 - Needs gatedtrain 0.7 (`gatedtrain>=0.7,<0.8`). The pack's code needed no change for it: its CPU tests (123) pass
@@ -399,10 +443,9 @@ converter's de-duplication key is the sha256 of the rendered input (question and
 choices is a separate row. It reads a source of at most 256 MiB, lists at most 100 refused lines (the total is
 given) and writes its output through a temporary file, with the owner's umask.
 
-Release note for the next release: `generate_vllm.py` changed (the sentinel branch on top of the 0.2.0 generator), so
-the generator hash differs from the 0.1.0 and the 0.2.0 generators. Registrations made with another generator hash
-differ. Nothing in the pack pins the hash in code (it is computed from the file); the math prompts are byte for byte
-those of 0.1.0 and 0.2.0, and a test records their hash. The letter prompt runs under either decoding.
+The sentinel branch changed `generate_vllm.py`, so its hash differs from the 0.1.0 and 0.2.0 generators (see
+[Changes in 0.3.0](#changes-in-030)). Nothing in the pack pins the hash in code (it is computed from the file). The
+letter prompt runs under either decoding.
 
 ## What the keeper checks and what is cooperative
 
