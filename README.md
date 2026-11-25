@@ -71,11 +71,28 @@ work as in 0.2.0, apart from the generator hash below.
 - **`campaign create --start-model DIR`** must name a directory holding exactly the six deployable files, not a
   Hugging Face download directory (see [Campaign rounds](#campaign-rounds)).
 - CI tests against gatedtrain v0.8.0 (its tag for the source checkout of the end to end's harness, and
-  `gatedtrain==0.8.0` from PyPI). The owner tags and publishes gatedtrain v0.8.0 first: until then this repository's
-  CI fails at that checkout.
+  `gatedtrain==0.8.0` from PyPI).
 
 Known limits of this release:
 
+- **A campaign's default sets do not fit the keeper's evaluation time limit under greedy decoding.** The keeper runs
+  one inference container per arm over the whole set and stops it after the batch generator's limit of 1,200 s
+  (gatedtrain AN-25; the driver's wait for an evaluation caps the limit, so the pack cannot raise it). Greedy
+  decoding runs one request at a time (`max_num_seqs=1`, `enforce_eager`, 1,024 new tokens) and every item twice
+  (the registered seed and the keeper's AN-26 control pass). Measured: two such passes over 399 GSM8K training items
+  took 17 min 42 s with the base model on a 24 GB GPU (RTX 4090 class), about 1.33 s per generation (see
+  [Decoding](#decoding)). Derived from that pace: 1,200 s fits about 450 items per arm at zero margin; a campaign at
+  the default round MDE 0.05 seals 1,595 items per set (S, C and the regression set alike), about 3.5 times over,
+  so every sealed evaluation would run out and crash, which spends its alpha. Until a keeper or pack decision is
+  made, a GPU campaign on this pack must use smaller sets, for example `campaign create --round-mde 0.10
+  --regression-margin 0.10`: 399 items per set (gatedtrain's sizing), derived about 1,060 s per arm, a margin of
+  about 13 %. That is a weaker guarantee: the round and closing tests are sized to detect gains of 10 points, and
+  the regression set allows a drop of up to 10 points. The target file may still be larger than the minimum (the
+  rows beyond the sealed sets are released for training; the targeted training set needs at least 2,690 training
+  rows after the dev split). The alternatives are open owner decisions, not taken here: change the keeper's limit or
+  design (for example several containers per arm), sampled decoding for campaigns, or a faster deterministic
+  decoding. The speed of the multiple-choice letter prompt and of a merged LoRA model is unmeasured and may differ
+  from the probe's.
 - A round trains without replay: replay from the regression sets is not wired (the round gets the empty replay
   record).
 - The campaign path is not yet run on a GPU: LoRA training with TRL GRPO and colocated vLLM, the merge on the real
@@ -399,9 +416,10 @@ runs after `preregister`.
   sets is not wired in milestone 1 (the keeper gives counts of a regression set's released rows, not the rows).
 - **Report.** The `report` stage of a round project gets the keeper's signed round result instead of a project report;
   when the round's test passed, the keeper runs the campaign's regression check itself before it signs the result.
-- **Tested on the CPU only.** `tests/test_e2e_campaign_fake.py` runs a two-round campaign through gatedtrain's command
-  line and a real (same-user) keeper process: create with a converted multiple-choice regression set, confirm, approve,
-  round 1 accepted, round 2 better on the target but regressing on the regression set and not accepted, close, verify.
+- **Tested on the CPU only.** `tests/test_e2e_campaign_fake.py` runs a three-round campaign through gatedtrain's
+  command line and a real (same-user) keeper process: create with a converted multiple-choice regression set,
+  confirm, approve, round 1 accepted, rounds 2 and 3 (both on round 1's candidate) better on the target but
+  regressing on the regression set and not accepted, close, verify.
   The containers, the training jobs and vLLM are fakes there (the test's docstring lists what is real and what is
   not); no campaign has run on a GPU.
 

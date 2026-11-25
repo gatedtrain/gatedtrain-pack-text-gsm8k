@@ -43,7 +43,12 @@ from gatedtrain.errors import Problem, Refused
 
 from .generate_vllm import MC4_SENTINEL
 
-# 3,190 sealed rows are what a 0.05 margin needs (keeper plan, gates.plan); see design 5.6 (minimum rows >= 3,190).
+# The rows a regression file needs at the default margin 0.05 (DEFAULT_MARGIN): gatedtrain's regression plan seals
+# 1,595 of 3,190 rows (sealed_eval.regression_size; design 5.6, minimum rows >= 3,190; a test checks the value against
+# gatedtrain's sizing, so it is not changed). A larger margin needs fewer rows: margin 0.10 seals 399 of 798. Note
+# (README known limits): 1,595 sealed items do not fit the keeper's 1,200 s evaluation limit per arm under greedy
+# decoding; a GPU campaign on this pack uses margin 0.10 until that is decided. The converter still asks for 3,190
+# rows, which serves both margins (the keeper seals only what the margin needs and releases the rest).
 MIN_ROWS = 3190
 LETTERS = "ABCD"
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")

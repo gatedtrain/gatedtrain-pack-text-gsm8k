@@ -1,4 +1,4 @@
-"""A self-rewriting campaign of two rounds with this pack's round pipeline (`campaign-round.yaml`), end to end on the
+"""A self-rewriting campaign of three rounds with this pack's round pipeline (`campaign-round.yaml`), end to end on the
 CPU through gatedtrain's command line (the pattern of `test_e2e_fake.py` and of gatedtrain's
 `tests/test_an_campaign_e2e.py`).
 
@@ -28,7 +28,8 @@ much worse on R). The keeper's eval venv and the training runtime are stand-in f
 trip wires.
 
 The rounds: round 1 passes on S and R holds (accepted, the head moves to its candidate); round 2 trains on round 1's
-candidate, passes on S but regresses on R (not accepted, the head stays); the close tests round 1's candidate against
+candidate, passes on S but regresses on R (not accepted, the head stays); round 3 again starts from round 1's
+candidate (not round 2's) and is not accepted for the same reason; the close tests round 1's candidate against
 model_0 on C and R (PASS). `campaign verify` exits 1 for the same-user keeper alone (gatedtrain's own exit mapping,
 `campaign_exit_ok`, as in gatedtrain's campaign e2e). Every command's stderr is empty, and no sealed input (S, C or
 R) appears in any output, file of the campaign directory, backend output, fake daemon state or keeper log.
@@ -277,7 +278,7 @@ class CampaignEndToEndTest(unittest.TestCase):
         croot = self.tmp / "campaign"
         doc = self.cli("campaign", "create", str(croot), "--keeper", str(self.kp.socket), "--data", str(self.target),
                        "--scorer", scenario.SCORER, "--round-margin", str(ROUND_MARGIN), "--start-model",
-                       str(self.start_dir), "--max-rounds", "2", "--regression-data", str(reg), "--regression-name",
+                       str(self.start_dir), "--max-rounds", "3", "--regression-data", str(reg), "--regression-name",
                        "mc", "--regression-scorer", scenario.MC_SCORER)
         d = doc["data"]
         self.assertEqual((d["state"], d["n_sealed_each"]), ("awaiting_confirmation", TARGET_ROWS // 4))
@@ -315,6 +316,18 @@ class CampaignEndToEndTest(unittest.TestCase):
                                             {"n": 2, "state": "settled", "accepted": False}])
         self.assertEqual(sorted(status["chain_head"]), files_of(cand1))
 
+        # round 3 after the rejected round: its base is round 1's candidate again (never round 2's), its bytes found
+        # in round 1's model reference; it regresses on R as round 2 did: not accepted, the head stays
+        p3 = self.round(croot, 3, files_of(cand1), "round project round1")
+        base3 = self.read(p3, "stages/use_chain_head/base.json")
+        self.assertEqual(files_of(base3), files_of(cand1))
+        self.assertNotEqual(files_of(base3), files_of(cand2))
+        report3 = self.cli("project", "report", str(p3), expect=EXIT_NOT_PASS)["data"]["report"]
+        self.assertEqual((report3["round"], report3["accepted"]), (3, False))
+        status = self.status(croot)
+        self.assertEqual([(r["n"], r["accepted"]) for r in status["rounds"]], [(1, True), (2, False), (3, False)])
+        self.assertEqual(sorted(status["chain_head"]), files_of(cand1))
+
         # the failure reports: round 1 targets the labels model_0 misses, round 2 those round 1's candidate misses
         fr1 = self.read(p1, "stages/find_weaknesses/failure_report.json")
         fr2 = self.read(p2, "stages/find_weaknesses/failure_report.json")
@@ -341,7 +354,8 @@ class CampaignEndToEndTest(unittest.TestCase):
                        str(baseline))["data"]["report"]
         self.assertEqual((rep["headline"], rep["regression_guard"]), ("PASS", "checked"))
         self.assertEqual([(r["round"], r["state"], r["accepted"], r["not_accepted_by"]) for r in rep["rounds"]],
-                         [(1, "passed", True, None), (2, "passed", False, "regression")])
+                         [(1, "passed", True, None), (2, "passed", False, "regression"),
+                          (3, "passed", False, "regression")])
         self.assertIs(rep["closing"]["c"]["passed"], True)
         self.assertEqual([(r["name"], r["held"]) for r in rep["closing"]["regression"]], [("mc", True)])
         self.assertEqual(rep["final"]["files"], files_of(cand1))
@@ -358,8 +372,8 @@ class CampaignEndToEndTest(unittest.TestCase):
         doc = self.cli("campaign", "verify", str(croot), "--fingerprint", fp, expect=EXIT_NOT_PASS)
         out = doc["data"]
         self.assertEqual(doc["problems"], [])
-        self.assertEqual((out["anchor"], out["headline"], out["rounds"]), ("fingerprint", "PASS", 2))
-        self.assertEqual((out["projects_verified"], out["projects_not_found"]), ([1, 2], []))
+        self.assertEqual((out["anchor"], out["headline"], out["rounds"]), ("fingerprint", "PASS", 3))
+        self.assertEqual((out["projects_verified"], out["projects_not_found"]), ([1, 2, 3], []))
         self.assertEqual(out["report_guarantees"], [texts.KEEPER_SAME_USER_GUARANTEE])
         self.assertFalse(campaign_exit_ok(out))
         self.assertTrue(campaign_exit_ok({**out, "report_guarantees": [texts.KEEPER_GUARANTEE]}))
@@ -368,10 +382,10 @@ class CampaignEndToEndTest(unittest.TestCase):
 
         # the jobs ran on the fake backend only: per round the dev generation, the LoRA smoke and the LoRA update
         runs = FakeRuntime(state_dir=self.fake).runs
-        self.assertEqual(len(runs), 6)
+        self.assertEqual(len(runs), 9)
         for spec in runs:
             self.assertEqual((spec.image, spec.network), (job.IMAGE, "none"))
-        self.assertEqual(sum("--lora-rank" in r.argv for r in runs), 4)
+        self.assertEqual(sum("--lora-rank" in r.argv for r in runs), 6)
         self.assert_no_sealed_input(croot)
 
     def assert_no_sealed_input(self, croot: Path) -> None:
@@ -379,9 +393,15 @@ class CampaignEndToEndTest(unittest.TestCase):
         directory (round projects, job logs and records included), backend output, host work directory, fake daemon
         state or the keeper's log. Every input carries its own id, so a hit is any sealed id in any text."""
         sealed: set[str] = set()
-        for items in (self.kp.state / "sets").glob("*/items.json"):
+        sets = sorted((self.kp.state / "sets").glob("*/items.json"))
+        for items in sets:
             for item in json.loads(items.read_bytes()):
                 sealed.update(ANY_ID.findall(item["input"])[:1])
+        # self-check: the scan finds a sealed id in known-positive texts (a sentence, and the keeper's sealed sets)
+        one = sorted(sealed)[0]
+        self.assertEqual(sealed.intersection(ANY_ID.findall(f"see {one}, then {one}0 and x{one}y")), {one})
+        for items in sets:
+            self.assertTrue(sealed.intersection(ANY_ID.findall(items.read_text(encoding="utf-8"))), items)
         self.assertGreaterEqual(len({s for s in sealed if TARGET_ID.fullmatch(s)}), TARGET_ROWS // 2)
         self.assertGreaterEqual(len({s for s in sealed if REGRESSION_ID.fullmatch(s)}), REGRESSION_ROWS // 2)
         seen = {f"output {i}": t for i, t in enumerate(self.outputs)}

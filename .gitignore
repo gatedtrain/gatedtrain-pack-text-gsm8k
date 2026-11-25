@@ -8,3 +8,4 @@ dist/
 .DS_Store
 .superpowers/
 tests/tmp-job-*/
+tests/tmp-campaign-e2e-*/

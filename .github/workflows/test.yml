@@ -1,7 +1,6 @@
 # Run the pack's CPU tests on every push and pull request. The end-to-end test drives gatedtrain's own test harness
 # (not in the wheel), so gatedtrain's source is checked out at the release the pack is tested with; the recipe is
 # checked out for the tests that compare the pack's training script and runtime with it. No GPU, Docker or models.
-# gatedtrain v0.8.0 (campaigns) is tagged and published by the owner; until then the checkout and the install fail.
 name: test
 
 on:

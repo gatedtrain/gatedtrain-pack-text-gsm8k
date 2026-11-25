@@ -4,6 +4,12 @@
 # the same second with the same goal would get the same id). Copy this file, set the params below, and pass the copy
 # to `gatedtrain project create --pipeline <copy> --keeper <socket>`.
 #
+# Time limit (README "Changes in 0.3.0", known limits): under greedy decoding the keeper's batch limit of 1,200 s per
+# arm fits about 450 sealed items at the measured pace, and a campaign at the default round MDE 0.05 seals 1,595
+# items per set, so its sealed evaluations would run out. Until a keeper or pack decision is made, create a GPU
+# campaign on this pack with smaller sets, e.g. `campaign create --round-mde 0.10 --regression-margin 0.10` (399 items
+# per set; detects only 10-point gains, allows a 10-point regression).
+#
 # The base is the keeper's chain head (use_chain_head): no param names a base directory. Round 1 starts from the
 # files declared at `campaign create --start-model DIR` (a directory holding exactly the six deployable files);
 # later rounds from the last accepted round's candidate. The stage finds the bytes by sha256 in the campaign's
