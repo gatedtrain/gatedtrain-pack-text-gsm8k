@@ -69,3 +69,31 @@ def score(prediction: Any, label: Any) -> float:
         return 0.0
     got = extract(prediction)
     return 1.0 if got is not None and got == normalise(label) else 0.0
+
+
+# A standalone ASCII letter A-D: not next to another ASCII letter, digit or underscore.
+_LETTER = re.compile(r"(?<![A-Za-z0-9_])[A-D](?![A-Za-z0-9_])")
+_ANSWER_TAG = re.compile(r"<answer>\s*([A-D])\s*</answer>")
+_MC_LABELS = frozenset("ABCD")
+
+
+def label_ok_mc(label: Any) -> bool:
+    """True when the label is one of the strings "A", "B", "C", "D"."""
+    return isinstance(label, str) and label in _MC_LABELS
+
+
+def extract_mc(response: str) -> str | None:
+    """The letter of the last `<answer>X</answer>` if there is one (the form the multiple-choice prompt asks for; it
+    also keeps a stray capital "A" in the reasoning from counting), else the last standalone A-D letter, else None."""
+    tags = _ANSWER_TAG.findall(response)
+    if tags:
+        return tags[-1]
+    found = _LETTER.findall(response)
+    return found[-1] if found else None
+
+
+def score_mc(output: Any, label: Any) -> float:
+    """1.0 when the extracted letter equals the label (A-D), else 0.0 (no letter, a bad label or a non-string)."""
+    if not isinstance(output, str) or not label_ok_mc(label):
+        return 0.0
+    return 1.0 if extract_mc(output) == label else 0.0

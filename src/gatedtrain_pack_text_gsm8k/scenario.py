@@ -11,6 +11,8 @@ and its pipeline file.
   from it, whatever the owner's shell sets. The keeper still runs the generator only when that interpreter is a
   regular file inside one of its configured eval trees (`keeper serve --eval-tree`), so the variable can move the eval
   venv, never take it out of those trees.
+- `scorers` also registers `mc_letter` (`answer.score_mc`, same file hash) for multiple-choice regression sets, and
+  `REGRESSION_SETS` lists the pack's default regression sets as pointers (no data).
 - `scorers` registers `gsm8k_answer` by reference: `answer.score`, the sha256 of `answer.py` (the file that defines
   it, which imports only the standard library), and `answer.label_ok`.
 - `pipeline` is `pipeline.yaml` beside this file. `ROUND_PIPELINE`, `campaign-round.yaml` beside it, is the pipeline of
@@ -31,12 +33,13 @@ from gatedtrain.ainative.batch import DEFAULT_TIME_LIMIT_S, BatchGenerator
 from gatedtrain.ainative.hostsetup import DEFAULT_EVAL_VENV
 from gatedtrain.canonical import file_sha256
 
-from . import answer
+from . import answer, regression
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 NAME = "text-gsm8k"
 GENERATOR = "text_gsm8k_vllm"
 SCORER = "gsm8k_answer"
+MC_SCORER = "mc_letter"
 EVAL_PYTHON_ENV = "GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON"
 # The eval venv's python where `gatedtrain setup host` builds it.
 DEFAULT_EVAL_PYTHON = str(PurePosixPath(DEFAULT_EVAL_VENV) / "bin" / "python")
@@ -71,7 +74,31 @@ SCORERS = {SCORER: {
     "what": "final numeric answer equals the label",
     "unit": "accuracy",
     "label_ok": answer.label_ok,
+}, MC_SCORER: {
+    "id": "mc_letter@0.1",
+    "fn": answer.score_mc,
+    "code_sha256": file_sha256(Path(answer.__file__).resolve()),
+    "planning_sd": 0.5,
+    "direction": "higher_is_better",
+    "range": [0, 1],
+    "what": "the chosen letter A-D equals the label",
+    "unit": "accuracy",
+    "label_ok": answer.label_ok_mc,
 }}
+
+# Default regression sets (design 5.6, owner decision 8): pointers only. The pack ships no data and fetches none; the
+# owner downloads the source, runs the converter and records the sha256 (see `regression.py`). Everything below about
+# the source (licence, size) is from the author's memory and NOT verified: verify it before relying on it.
+REGRESSION_SETS: list[dict[str, Any]] = [{
+    "name": "mmlu-test-mc4",
+    "source_pointer": "https://huggingface.co/datasets/cais/mmlu (config 'all', split 'test'), exported to JSONL",
+    "archive_sha256": None,                       # never invented: the owner records it
+    "archive_sha256_status": "owner-to-record",
+    "converter": "gatedtrain-pack-text-gsm8k-regression",
+    "scorer": MC_SCORER,
+    "licence": "MIT (unverified: the owner must check the dataset card before use)",
+    "min_rows": regression.MIN_ROWS,
+}]
 
 
 @dataclass(frozen=True)

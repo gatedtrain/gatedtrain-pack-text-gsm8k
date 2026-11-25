@@ -137,6 +137,7 @@ What the pack registers with gatedtrain:
 | `gatedtrain.stages` | `gsm8k_profile_data`, `gsm8k_choose_task_and_base`, `gsm8k_build_train_set`, `gsm8k_write_recipe`, `gsm8k_smoke`, `gsm8k_train`; for self-rewriting campaigns `gsm8k_split_dev` (a dev set for error analysis, kept out of training) and `gsm8k_find_weaknesses` (the dev-set failure report, one GPU job) and `gsm8k_build_targeted_train_set` (the round's training mix: target-group rows up to a capped share (default 40 %, at most 50 %, replay rows in a target group included), the rest, replay rows up to 10 %, no repeated row) and `gsm8k_update_lora` (the LoRA update: the recipe's GRPO run with a LoRA adapter, profile `lora_full` or `lora_smoke`; the job merges the adapter into the base weights and the candidate is the merged full-weights directory, the adapter stays in the job output; not yet run on a GPU) and `gsm8k_use_chain_head` (a campaign round's base: the keeper's chain head, see [Campaign rounds](#campaign-rounds)) and `gsm8k_empty_replay` (the round's empty replay record); `gsm8k_smoke` takes `profile` `smoke` (default) or `lora_smoke` | `stages.py` |
 | `gatedtrain.adapters` | `text-gsm8k-grpo` | `adapter.py` `PLUGIN`: the training job's trainer row and the evaluator row |
 | console script | `gatedtrain-pack-text-gsm8k-data` | `data.py`: GSM8K rows to the intake format |
+| console script | `gatedtrain-pack-text-gsm8k-regression` | `regression.py`: a multiple-choice source to a regression set's intake format, see [Regression sets](#regression-sets) |
 
 The pack derives from the recipe
 [`gatedtrain-recipe-trl-grpo-gsm8k`](https://github.com/gatedtrain/gatedtrain-recipe-trl-grpo-gsm8k) (its training
@@ -347,6 +348,40 @@ runs after `preregister`.
   when the round's test passed, the keeper runs the campaign's regression check itself before it signs the result.
 
 Rules: TXT-6 (the campaign round's dev split, failure report and chain-head base), TXT-7 (training mix and replay).
+
+## Regression sets
+
+A self-rewriting campaign guards what it must not lose with a regression set (a second sealed set the keeper tests for
+non-inferiority). The pack ships **pointers only** (`scenario.REGRESSION_SETS`, with the scorer, licence and minimum row
+count of each) and a converter; it ships and fetches no data. The default set is `mmlu-test-mc4`: the MMLU test split
+(four-choice questions), scored by the scorer `mc_letter` (`answer.score_mc`: the letter of the last `<answer>X</answer>`,
+else the last standalone ASCII letter A-D; no letter scores 0).
+
+What the owner does:
+
+1. Download the source named by the pointer and export it to JSONL (`question`, `choices` with four strings, `answer` as
+   0-3 or A-D; the ARC form `choices.text/label` and `answerKey` is accepted too).
+2. Run `gatedtrain-pack-text-gsm8k-regression --src mmlu-test.jsonl --dst regression.jsonl`. It refuses by line number
+   (never row content), drops duplicate questions (by the sha256 of the question) and counts them, and refuses fewer
+   than 3,190 distinct rows with the count and the fix. It prints the sha256 of the source: **record it**. The pointer's
+   `archive_sha256` is `None` with status `owner-to-record` because the author has no network and never invents a
+   hash; pass the recorded hash as `--expect-sha256` afterwards, and a different file is refused. Without it the
+   converter still converts and reports `sha256_checked: false`, since that run is how the owner learns the hash.
+3. Give `regression.jsonl` to the keeper as the campaign's regression data and confirm its hash, size and scorer.
+
+The licence (MIT) and the row count (about 14,000) of the default set are the author's recollection and **not
+verified**: verify both before relying on the set.
+
+How a multiple-choice item is prompted: each converted `input` is a plain string that starts with the line
+`[gatedtrain-mc4]` (`generate_vllm.MC4_SENTINEL`), then the question and the choices `A. ...` to `D. ...`. The generator
+uses its letter prompt only for an input that starts with that line exactly; the line is removed from the question the
+model sees, and every other item gets the math prompt, byte for byte as in 0.1.0. This is a **pack-level workaround**:
+the keeper runs one generator per model and has no per-set prompt. The proper fix is a per-set prompt in the
+registration; that is an owner / gatedtrain item for a later version, and this marker is to be replaced then.
+
+Release note for 0.2.0: `generate_vllm.py` changed (the sentinel branch), so its hash differs from 0.1.0 and
+registrations made with the 0.1.0 generator hash differ. Nothing in the pack pins that hash in code (it is computed from the
+file), the 0.1.0 math prompts are unchanged, and a test records their hash.
 
 ## What the keeper checks and what is cooperative
 

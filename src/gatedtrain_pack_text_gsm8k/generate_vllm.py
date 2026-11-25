@@ -3,7 +3,7 @@ container as
 
     python -I generate_vllm.py --items ITEMS --sampler SAMPLER --model MODEL_DIR --out OUT_DIR
 
-It is copied into the container on its own, so it imports nothing from the pack and embeds the prompt. It reads the
+It is copied into the container on its own, so it imports nothing from the pack and embeds its two prompts (math, and a letter prompt for items that start with `MC4_SENTINEL`). It reads the
 items (canonical `{"item_id", "input"}` lines, the input being the GSM8K question), the sampler and seeds
 (`{"sampler", "seeds"}`) and the model directory, and writes `OUT_DIR/predictions.jsonl`: one canonical JSON line
 `{"item_id", "prediction", "seed"}` per seed and item, in (seed, item) order, the prediction being the completion
@@ -28,6 +28,14 @@ import sys
 
 PROMPT = ("Solve the following math problem step by step. Put your final numerical answer after 'The answer is'."
           "\n\nProblem: {}")
+# Pack-level workaround, not the design: the keeper runs one generator per model and has no per-set prompt, so a
+# multiple-choice regression set (`regression.py`) marks its items with this first line instead. This file is copied
+# into the container on its own, so the constant lives here and `regression.py` imports it. An item is multiple
+# choice only if its raw input string starts with the sentinel followed by a newline; nothing else is inspected.
+MC4_SENTINEL = "[gatedtrain-mc4]"
+# The letter-answer prompt of a multiple-choice item. `answer.score_mc` reads the `<answer>X</answer>` form it asks for.
+MC_PROMPT = ("Answer the following multiple-choice question. You may reason briefly. Then give only the letter of the "
+             "correct choice (A, B, C or D) in the form <answer>X</answer>.\n\nQuestion: {}")
 SAMPLER_KEYS = frozenset({"name", "temperature", "top_p", "max_new_tokens", "enable_thinking", "decoding"})
 PREDICTIONS = "predictions.jsonl"
 
@@ -44,6 +52,15 @@ _ENV_DEFAULTS = (
 
 class _Refusal(Exception):
     pass
+
+
+def build_prompt(text: str) -> str:
+    """The user message for one item: the letter prompt (sentinel line removed) for a multiple-choice item, else the
+    math prompt, byte-identical to the 0.1.0 generator."""
+    head = MC4_SENTINEL + "\n"
+    if text.startswith(head):
+        return MC_PROMPT.format(text[len(head):])
+    return PROMPT.format(text)
 
 
 def _number(value) -> bool:
@@ -111,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
     llm = LLM(model=args.model, dtype="bfloat16", generation_config="vllm", max_model_len=2048,
               gpu_memory_utilization=0.85, enforce_eager=True, seed=0, **extra)
     tokenizer = llm.get_tokenizer()
-    prompts = [tokenizer.apply_chat_template([{"role": "user", "content": PROMPT.format(item["input"])}],
+    prompts = [tokenizer.apply_chat_template([{"role": "user", "content": build_prompt(item["input"])}],
                                              tokenize=False, add_generation_prompt=True, enable_thinking=False)
                for item in items]
     lines = []
