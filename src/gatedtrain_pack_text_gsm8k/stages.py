@@ -6,7 +6,7 @@ job.py `train_job`): smoke applies the MM-38 checks to the files the script writ
 last checkpoint's six deployable files off as the candidate. `gsm8k_split_dev` sets a dev set aside from the released
 training rows and `gsm8k_find_weaknesses` runs the batch generator on it as a GPU job and writes the failure report
 (design 5.8). Pack refusals use the rules `TXT-<n>`: TXT-1 training rows, TXT-2 base model, TXT-3 training output,
-TXT-4 job parameters (as job.py), TXT-5 recipe, TXT-6 dev split and failure report; smoke refusals MM-38.
+TXT-4 job parameters (as job.py), TXT-5 recipe, TXT-6 dev split and failure report, TXT-7 targeted training set; smoke refusals MM-38.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import math
 import os
 import re
 import stat
+from fractions import Fraction
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from gatedtrain.ext.smoke import GPU_MEM_LIMIT_GB
 
 from . import job as job_mod
 from .answer import label_ok, normalise, score
+from .groups import group_keys
 from .weakness import select_targets
 
 SCHEMA_VERSION = 1
@@ -84,6 +86,12 @@ DEV_GPU_HOURS = 0.05
 DEV_TIME_LIMIT_S = 1800
 DEV_INPUTS_DIR = "dev-inputs"
 CODE_FILES = ("generate_vllm.py", "answer.py", "groups.py", "weakness.py")
+# The targeted training set (TXT-7).
+SCHEMA_REPLAY = "gatedtrain_pack_text_gsm8k.replay"
+TARGET_SHARE = Fraction(2, 5)           # [call] default share of target rows in the mix; at most MAX_TARGET_SHARE
+MAX_TARGET_SHARE = Fraction(1, 2)
+REPLAY_SHARE = Fraction(1, 10)          # default and maximum share of replay rows
+MIN_TRAIN_ROWS = 2690                   # the plan's training rows at round MDE 0.05
 _CHECKPOINT = re.compile(r"checkpoint-([0-9]+)")
 _CHUNK = 1 << 20
 
@@ -1034,4 +1042,158 @@ class FindWeaknesses(_JobStage):
         extra = sorted(set(r) - set(fixed) - set(derived) - {"job_id", "predictions_sha256"})
         if extra:
             return bad(extra[0], f"the report holds fields it does not define: {', '.join(extra)}")
+        return []
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Targeted training set (design 5.8, step 6)
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _rank(seed: int, pool: str, row: dict) -> str:
+    """The sampling key of a row: sha256 of `<seed>:<pool>:<input sha256>`, independent of the input order."""
+    return hashlib.sha256(f"{seed}:{pool}:{_input_sha256(row['input'])}".encode()).hexdigest()
+
+
+def _share_ok(v: Any, top: Fraction, *, positive: bool) -> bool:
+    return (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+            and (v > 0 if positive else v >= 0) and Fraction(str(v)) <= top)
+
+
+def mix_sizes(n_target: int, n_other: int, n_replay: int, target: Fraction, replay: Fraction,
+              cap: int | None) -> tuple[int, int, int]:
+    """(target, other, replay) row counts of the largest mix that duplicates no row: replay rows are `floor(replay *
+    total)` (fewer when the replay pool is smaller), target rows `floor(target * total)`, the rest are other rows;
+    each count stays within its pool. Scarce target rows therefore shrink the other rows, never repeat a target row."""
+    top = n_target + n_other + n_replay
+    for total in range(min(top, cap) if cap else top, 0, -1):
+        c = min(n_replay, math.floor(replay * total))
+        a = math.floor(target * total)
+        b = total - a - c
+        if 0 < a <= n_target and 0 <= b <= n_other:
+            return a, b, c
+    return 0, 0, 0
+
+
+class BuildTargetedTrainSet:
+    """The round's training mix (design 5.8 step 6): rows of `train_rest` (the training rows without the dev set) in
+    the groups the failure report targets, at `target_share` of the mix (default 0.4, at most 0.5); the rest from the
+    other training rows; and up to `replay_share` (default and at most 0.1) released rows of the regression file
+    (`replay`; the input is always wired, an empty record means none). A row is a target row when it belongs to any
+    target group (the groups of different dimensions overlap), and shares are shares of rows. No row is repeated, no
+    label is new and no row is generated: when target rows are scarcer than the share asks for, the other rows are
+    sampled down, and when the mix would be smaller than `min_rows` (default 2,690) the stage refuses. Sampling is
+    by sha256 of the seed and the input, so the same inputs and seed give the same file. The output has the
+    `gsm8k_build_train_set` shape (`{question, answer}` rows) plus a `mix` record of the counts and shares."""
+
+    name = "gsm8k_build_targeted_train_set"
+    version = "0.1"
+    inputs = {"train_rest": SCHEMA_TRAIN_PART, "failure_report": SCHEMA_FAILURE_REPORT, "replay": SCHEMA_REPLAY}
+    outputs = {"train_set": SCHEMA_TRAIN_SET}
+    needs: frozenset[str] = frozenset()
+    params = frozenset({"target_share", "replay_share", "seed", "size", "min_rows"})
+    trains = False
+
+    def _params(self, ctx: StageContext) -> dict:
+        p = ctx.params
+        t, r = p.get("target_share", float(TARGET_SHARE)), p.get("replay_share", float(REPLAY_SHARE))
+        if not _share_ok(t, MAX_TARGET_SHARE, positive=True):
+            raise _refuse("TXT-7", "params.target_share", f"target_share {t!r} is not a number above 0 and at most "
+                          f"{float(MAX_TARGET_SHARE)}", f"set target_share between 0 (exclusive) and "
+                          f"{float(MAX_TARGET_SHARE)} (default {float(TARGET_SHARE)})")
+        if not _share_ok(r, REPLAY_SHARE, positive=False):
+            raise _refuse("TXT-7", "params.replay_share", f"replay_share {r!r} is not a number from 0 to "
+                          f"{float(REPLAY_SHARE)}", f"set replay_share between 0 and {float(REPLAY_SHARE)} "
+                          f"(default {float(REPLAY_SHARE)})")
+        out: dict[str, Any] = {"target_share": Fraction(str(t)), "replay_share": Fraction(str(r))}
+        for key, default, low, fix in (("seed", 0, 0, "set seed to a non-negative integer"),
+                                       ("size", None, 1, "set size to a positive integer or leave it out"),
+                                       ("min_rows", MIN_TRAIN_ROWS, 1, "set min_rows to a positive integer")):
+            v = p.get(key, default)
+            if v is None and key == "size":
+                out[key] = None
+            elif isinstance(v, int) and not isinstance(v, bool) and low <= v < 2**63:
+                out[key] = v
+            else:
+                raise _refuse("TXT-7", f"params.{key}", f"{key} {v!r} is not an integer of at least {low}", fix)
+        return out
+
+    @staticmethod
+    def _pool(rec: Any, field_: str, *, empty: bool, fix: str) -> list[dict]:
+        rows = rec.get("rows") if isinstance(rec, dict) else None
+        if not (isinstance(rows, list) and (rows or empty) and all(
+                isinstance(r, dict) and isinstance(r.get("input"), str) and label_ok(r.get("label")) for r in rows)):
+            raise _refuse("TXT-7", f"inputs.{field_}.rows", "the rows are missing, empty, malformed or have labels "
+                          "that are not numbers", fix)
+        seen, out = set(), []
+        for r in rows:
+            h = _input_sha256(r["input"])
+            if h not in seen:
+                seen.add(h)
+                out.append({"input": r["input"], "label": r["label"]})
+        return out
+
+    def _build(self, ctx: StageContext) -> dict:
+        p = self._params(ctx)
+        rest = self._pool(_read(ctx, "train_rest", "TXT-7"), "train_rest", empty=False, fix="rerun gsm8k_split_dev")
+        rep_all = self._pool(_read(ctx, "replay", "TXT-7"), "replay", empty=True,
+                             fix="rerun the stage that writes the replay rows")
+        report = _read(ctx, "failure_report", "TXT-7")
+        targets = report.get("targets")
+        if not (isinstance(targets, list) and targets and all(isinstance(t, str) and t for t in targets)):
+            raise _refuse("TXT-7", "inputs.failure_report.targets", "the failure report names no target group",
+                          "rerun gsm8k_find_weaknesses on a dev set with groups below the dev mean, or build the "
+                          "round without targeting")
+        want = set(targets)
+        tgt = [r for r in rest if any(f"{d}={v}" in want for d, v in group_keys(r).items())]
+        if not tgt:
+            raise _refuse("TXT-7", "inputs.train_rest.rows", f"none of the {len(rest)} training rows is in one of "
+                          f"the {len(targets)} target groups", "check that the failure report was made for this "
+                          "task's groups, or build the round without targeting")
+        tgt_ids = {_input_sha256(r["input"]) for r in tgt}
+        oth = [r for r in rest if _input_sha256(r["input"]) not in tgt_ids]
+        rest_ids = {_input_sha256(r["input"]) for r in rest}
+        rep = [r for r in rep_all if _input_sha256(r["input"]) not in rest_ids]
+        a, b, c = mix_sizes(len(tgt), len(oth), len(rep), p["target_share"], p["replay_share"], p["size"])
+        if a + b + c < p["min_rows"]:
+            raise _refuse("TXT-7", "params.min_rows", f"the largest mix without a repeated row has {a + b + c} rows "
+                          f"({len(tgt)} target, {len(oth)} other, {len(rep)} replay rows available at target_share "
+                          f"{float(p['target_share'])}), fewer than min_rows {p['min_rows']}",
+                          "add training rows, lower target_share, or lower min_rows (or size); rows are never "
+                          "repeated to reach a count")
+        seed = p["seed"]
+        picked = [r for pool, rows, n in (("target", tgt, a), ("other", oth, b), ("replay", rep, c))
+                  for r in sorted(rows, key=lambda r: _rank(seed, pool, r))[:n]]
+        picked.sort(key=lambda r: _rank(seed, "order", r))
+        out = [{"question": r["input"], "answer": normalise(r["label"])} for r in picked]
+        mix = {"seed": seed, "targets": list(targets), "target_share_asked": float(p["target_share"]),
+               "replay_share_asked": float(p["replay_share"]), "size_cap": p["size"], "min_rows": p["min_rows"],
+               "n_train_rest": len(rest), "n_target_available": len(tgt), "n_other_available": len(oth),
+               "n_replay_available": len(rep), "n_replay_dropped": len(rep_all) - len(rep),
+               "n_target": a, "n_other": b, "n_replay": c,
+               "target_share": round(a / len(out), 6), "replay_share": round(c / len(out), 6),
+               "train_rest_sha256": ctx.inputs["train_rest"].sha256,
+               "failure_report_sha256": ctx.inputs["failure_report"].sha256,
+               "replay_sha256": ctx.inputs["replay"].sha256}
+        return {**_meta(SCHEMA_TRAIN_SET), "n": len(out), "train_jsonl_sha256": _sha256_bytes(train_jsonl(out)),
+                "rows": out, "mix": mix}
+
+    def plan(self, ctx: StageContext) -> Proposal:
+        t = self._build(ctx)
+        m = t["mix"]
+        return Proposal(self.name, f"mix {t['n']} training rows: {m['n_target']} in the target groups "
+                        f"({m['target_share']:.1%}), {m['n_other']} others, {m['n_replay']} replay rows", {},
+                        {"gpu_hours": 0.0, "n": t["n"]})
+
+    def run(self, ctx: StageContext, decision: dict) -> dict[str, ArtifactRef]:
+        return {"train_set": ctx.project.write_artifact(ctx.stage or self.name, "train_set", self._build(ctx),
+                                                        SCHEMA_TRAIN_SET)}
+
+    def check(self, ctx: StageContext, outputs: dict[str, ArtifactRef]) -> list[Problem]:
+        try:
+            want = self._build(ctx)
+        except Refused as exc:
+            return list(exc.problems)
+        if ctx.project.read_artifact(outputs["train_set"]) != want:
+            return [Problem("TXT-7", "train_set", "the training set is not the mix of this stage's inputs and "
+                            "parameters", "rerun gsm8k_build_targeted_train_set")]
         return []

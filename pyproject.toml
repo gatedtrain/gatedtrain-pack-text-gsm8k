@@ -41,6 +41,7 @@ gsm8k_smoke = "gatedtrain_pack_text_gsm8k.stages:Smoke"
 gsm8k_train = "gatedtrain_pack_text_gsm8k.stages:Train"
 gsm8k_split_dev = "gatedtrain_pack_text_gsm8k.stages:SplitDev"
 gsm8k_find_weaknesses = "gatedtrain_pack_text_gsm8k.stages:FindWeaknesses"
+gsm8k_build_targeted_train_set = "gatedtrain_pack_text_gsm8k.stages:BuildTargetedTrainSet"
 
 [project.entry-points."gatedtrain.adapters"]
 text-gsm8k-grpo = "gatedtrain_pack_text_gsm8k.adapter:PLUGIN"
