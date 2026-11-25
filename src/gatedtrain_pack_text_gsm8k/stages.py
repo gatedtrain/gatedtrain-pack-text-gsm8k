@@ -1059,29 +1059,38 @@ def _share_ok(v: Any, top: Fraction, *, positive: bool) -> bool:
             and (v > 0 if positive else v >= 0) and Fraction(str(v)) <= top)
 
 
-def mix_sizes(n_target: int, n_other: int, n_replay: int, target: Fraction, replay: Fraction,
+def mix_sizes(n_target: int, n_other: int, replay_target: list[bool], target: Fraction, replay: Fraction,
               cap: int | None) -> tuple[int, int, int]:
-    """(target, other, replay) row counts of the largest mix that duplicates no row: replay rows are `floor(replay *
-    total)` (fewer when the replay pool is smaller), target rows `floor(target * total)`, the rest are other rows;
-    each count stays within its pool. Scarce target rows therefore shrink the other rows, never repeat a target row."""
+    """(target, other, replay) row counts of the largest mix that duplicates no row. `target` and `replay` are caps:
+    replay rows are `floor(replay * total)` (fewer when the pool is smaller; `replay_target[i]` tells whether the
+    i-th replay row in sampling order is a target row, and those count toward the target cap); target rows from
+    `train_rest` are as many as the pools give, at most `floor(target * total)` minus the replay target rows; the
+    other rows fill the rest from their pool. Scarce target rows give a share below the cap, never a repeated row."""
+    n_replay = len(replay_target)
     top = n_target + n_other + n_replay
     for total in range(min(top, cap) if cap else top, 0, -1):
         c = min(n_replay, math.floor(replay * total))
-        a = math.floor(target * total)
+        room = math.floor(target * total) - sum(replay_target[:c])
+        while room < 0 and c:                       # not reachable with replay <= 0.1 < target; kept for safety
+            c -= 1
+            room = math.floor(target * total) - sum(replay_target[:c])
+        a = min(n_target, room)
         b = total - a - c
-        if 0 < a <= n_target and 0 <= b <= n_other:
+        if a >= 0 and 0 <= b <= n_other and total > 0:
             return a, b, c
     return 0, 0, 0
 
 
 class BuildTargetedTrainSet:
     """The round's training mix (design 5.8 step 6): rows of `train_rest` (the training rows without the dev set) in
-    the groups the failure report targets, at `target_share` of the mix (default 0.4, at most 0.5); the rest from the
-    other training rows; and up to `replay_share` (default and at most 0.1) released rows of the regression file
-    (`replay`; the input is always wired, an empty record means none). A row is a target row when it belongs to any
-    target group (the groups of different dimensions overlap), and shares are shares of rows. No row is repeated, no
-    label is new and no row is generated: when target rows are scarcer than the share asks for, the other rows are
-    sampled down, and when the mix would be smaller than `min_rows` (default 2,690) the stage refuses. Sampling is
+    the groups the failure report targets, up to `target_share` of the mix (a CAP: default 0.4, at most 0.5; fewer
+    target rows give a lower share, recorded in `mix`); the rest from the other training rows; and up to
+    `replay_share` (a cap, default and at most 0.1) released rows of the regression file (`replay`; the input is
+    always wired, an empty record means none). A row is a target row when it belongs to any target group (the groups
+    of different dimensions overlap); shares are shares of rows, and replay rows in a target group count toward the
+    target cap. [call] No row is repeated (spec 5.8 step 6 says "repeated"; a repeated row is the same example
+    twice, so this stage samples up to the cap without replacement), no label is new and no row is generated. The
+    stage refuses only when the rows available under the caps are fewer than `min_rows` (default 2,690). Sampling is
     by sha256 of the seed and the input, so the same inputs and seed give the same file. The output has the
     `gsm8k_build_train_set` shape (`{question, answer}` rows) plus a `mix` record of the counts and shares."""
 
@@ -1152,25 +1161,27 @@ class BuildTargetedTrainSet:
         tgt_ids = {_input_sha256(r["input"]) for r in tgt}
         oth = [r for r in rest if _input_sha256(r["input"]) not in tgt_ids]
         rest_ids = {_input_sha256(r["input"]) for r in rest}
-        rep = [r for r in rep_all if _input_sha256(r["input"]) not in rest_ids]
-        a, b, c = mix_sizes(len(tgt), len(oth), len(rep), p["target_share"], p["replay_share"], p["size"])
-        if a + b + c < p["min_rows"]:
-            raise _refuse("TXT-7", "params.min_rows", f"the largest mix without a repeated row has {a + b + c} rows "
-                          f"({len(tgt)} target, {len(oth)} other, {len(rep)} replay rows available at target_share "
-                          f"{float(p['target_share'])}), fewer than min_rows {p['min_rows']}",
-                          "add training rows, lower target_share, or lower min_rows (or size); rows are never "
-                          "repeated to reach a count")
         seed = p["seed"]
-        picked = [r for pool, rows, n in (("target", tgt, a), ("other", oth, b), ("replay", rep, c))
-                  for r in sorted(rows, key=lambda r: _rank(seed, pool, r))[:n]]
+        rep = sorted((r for r in rep_all if _input_sha256(r["input"]) not in rest_ids),
+                     key=lambda r: _rank(seed, "replay", r))
+        rep_t = [any(f"{d}={v}" in want for d, v in group_keys(r).items()) for r in rep]
+        a, b, c = mix_sizes(len(tgt), len(oth), rep_t, p["target_share"], p["replay_share"], p["size"])
+        if a + b + c < p["min_rows"]:
+            raise _refuse("TXT-7", "params.min_rows", f"only {a + b + c} rows are available without a repeated row "
+                          f"({len(tgt)} target, {len(oth)} other, {len(rep)} replay rows in the pools; target cap "
+                          f"{float(p['target_share'])}, replay cap {float(p['replay_share'])}), fewer than min_rows "
+                          f"{p['min_rows']}", "add training rows, raise target_share (at most 0.5), or lower "
+                          "min_rows (or size); rows are never repeated to reach a count")
+        picked = [r for pool, rows, n in (("target", tgt, a), ("other", oth, b))
+                  for r in sorted(rows, key=lambda r: _rank(seed, pool, r))[:n]] + rep[:c]
         picked.sort(key=lambda r: _rank(seed, "order", r))
         out = [{"question": r["input"], "answer": normalise(r["label"])} for r in picked]
         mix = {"seed": seed, "targets": list(targets), "target_share_asked": float(p["target_share"]),
                "replay_share_asked": float(p["replay_share"]), "size_cap": p["size"], "min_rows": p["min_rows"],
                "n_train_rest": len(rest), "n_target_available": len(tgt), "n_other_available": len(oth),
                "n_replay_available": len(rep), "n_replay_dropped": len(rep_all) - len(rep),
-               "n_target": a, "n_other": b, "n_replay": c,
-               "target_share": round(a / len(out), 6), "replay_share": round(c / len(out), 6),
+               "n_target": a + sum(rep_t[:c]), "n_replay_target": sum(rep_t[:c]), "n_other": b, "n_replay": c,
+               "target_share": round((a + sum(rep_t[:c])) / len(out), 6), "replay_share": round(c / len(out), 6),
                "train_rest_sha256": ctx.inputs["train_rest"].sha256,
                "failure_report_sha256": ctx.inputs["failure_report"].sha256,
                "replay_sha256": ctx.inputs["replay"].sha256}

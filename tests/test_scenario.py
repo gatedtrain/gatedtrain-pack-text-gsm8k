@@ -147,7 +147,8 @@ class EntryPointTests(unittest.TestCase):
                          {"text-gsm8k": "gatedtrain_pack_text_gsm8k.scenario:SCENARIO"})
         self.assertIs(self.eps("gatedtrain.scenarios")["text-gsm8k"].load(), scenario.SCENARIO)
         st = {n: ep.load() for n, ep in self.eps("gatedtrain.stages").items()}
-        campaign = (stages.SplitDev, stages.FindWeaknesses, stages.BuildTargetedTrainSet)     # registered, not in pipeline.yaml
+        # registered, not in pipeline.yaml
+        campaign = (stages.SplitDev, stages.FindWeaknesses, stages.BuildTargetedTrainSet)
         self.assertEqual(st, {c.name: c for c in STAGE_CLASSES + campaign})
         self.assertEqual(set(st), set(STEPS.values()) | {c.name for c in campaign})
         ad = self.eps("gatedtrain.adapters")

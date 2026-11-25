@@ -61,16 +61,17 @@ class MixTests(TargetedLayout):
                 tgt = sum(1 for r in ts["rows"] if is_target({"input": r["question"], "label": r["answer"]}))
                 self.assertLessEqual(tgt / ts["n"], share)
                 self.assertEqual(ts["mix"]["n_target"], tgt)
-                self.assertGreater(tgt / ts["n"], share - 0.01)       # reached when rows allow
+                self.assertEqual(ts["n"], 400 if share >= 0.25 else ts["n"])   # all rows when targets fit the cap
         for bad in (0.51, 1, -0.1, 0, True, "0.4"):
             with self.subTest(bad=bad), self.assertRaises(Refused) as cm:
                 self.build(rows, params={"target_share": bad, "min_rows": 1})
             self.assertEqual(cm.exception.problems[0].field, "params.target_share")
 
-    def test_scarce_targets_cut_the_other_rows_not_duplicate_targets(self):
-        rows = rows_for(400)                     # 100 target rows, so at 40 % the mix holds 252 rows
-        _, _, ts = self.build(rows, params={"min_rows": 1})
-        self.assertEqual((ts["n"], ts["mix"]["n_target"], ts["mix"]["n_other"]), (252, 100, 152))
+    def test_scarce_targets_give_a_lower_share_not_a_refusal(self):
+        rows = rows_for(400)                     # 100 target rows (25 %), cap 40 %: every row is used
+        _, _, ts = self.build(rows, params={"min_rows": 400})
+        self.assertEqual((ts["n"], ts["mix"]["n_target"], ts["mix"]["n_other"]), (400, 100, 300))
+        self.assertEqual(ts["mix"]["target_share"], 0.25)
         self.assertEqual(len({r["question"] for r in ts["rows"]}), ts["n"])       # nothing twice
 
     def test_abundant_targets_are_sampled_down(self):
@@ -93,6 +94,15 @@ class MixTests(TargetedLayout):
             self.assertEqual(cm.exception.problems[0].field, "params.replay_share")
         _, _, none = self.build(rows, replay, params={"replay_share": 0, "min_rows": 1})
         self.assertEqual(none["mix"]["n_replay"], 0)
+
+    def test_replay_rows_in_target_groups_count_toward_the_cap(self):
+        rows = rows_for(100) + [{"input": f"Many {i}: 1, 2, 3, 4, 5, 6 apples?", "label": "5"} for i in range(300)]
+        replay = [{"input": f"Old {i}: 1, 2, 3, 4, 5, 6 pears?", "label": "7"} for i in range(100)]
+        _, _, ts = self.build(rows, replay, params={"target_share": 0.2, "min_rows": 1})
+        tgt = sum(1 for r in ts["rows"] if is_target({"input": r["question"], "label": r["answer"]}))
+        self.assertEqual(ts["mix"]["n_target"], tgt)
+        self.assertGreater(ts["mix"]["n_replay_target"], 0)
+        self.assertLessEqual(tgt / ts["n"], 0.2)
 
     def test_replay_may_be_empty_and_repeats_of_training_rows_are_dropped(self):
         rows = rows_for(200)
@@ -122,15 +132,16 @@ class MixTests(TargetedLayout):
         self.assertEqual(out[0], out[1])
         self.assertNotEqual(out[0], out[2])
         shuffled = self.build(list(reversed(rows)), params={"seed": 1, "min_rows": 1})[2]
-        self.assertEqual(self.build(rows, params={"seed": 1, "min_rows": 1})[2]["rows"], shuffled["rows"])                      # independent of the input order
+        same = self.build(rows, params={"seed": 1, "min_rows": 1})[2]
+        self.assertEqual(same["rows"], shuffled["rows"])                # input order is irrelevant
 
     def test_row_count_meets_profile_minimum(self):
         self.assertEqual(stages.MIN_TRAIN_ROWS, 2690)
         rows = rows_for(400)
-        _, _, ts = self.build(rows, params={"min_rows": 252})
-        self.assertGreaterEqual(ts["n"], 252)
-        with self.assertRaises(Refused) as cm:                  # 253 would need a duplicated row
-            self.build(rows, params={"min_rows": 253})
+        _, _, ts = self.build(rows, params={"min_rows": 400})
+        self.assertGreaterEqual(ts["n"], 400)
+        with self.assertRaises(Refused) as cm:                  # 401 would need a duplicated row
+            self.build(rows, params={"min_rows": 401})
         p = cm.exception.problems[0]
         self.assertEqual((p.rule, p.field), ("TXT-7", "params.min_rows"))
         self.assertTrue(p.fix)
@@ -141,7 +152,7 @@ class MixTests(TargetedLayout):
     def test_size_caps_the_mix(self):
         _, _, ts = self.build(rows_for(400), params={"size": 100, "min_rows": 1})
         self.assertEqual(ts["n"], 100)
-        self.assertEqual(ts["mix"]["n_target"], 40)
+        self.assertEqual(ts["mix"]["n_target"], 40)             # the 40 % cap of 100 rows
         with self.assertRaises(Refused) as cm:
             self.build(rows_for(400), params={"size": 0, "min_rows": 1})
         self.assertEqual(cm.exception.problems[0].field, "params.size")
