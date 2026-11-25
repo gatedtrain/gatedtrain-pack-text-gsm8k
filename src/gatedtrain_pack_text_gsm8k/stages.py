@@ -3,8 +3,10 @@
 `gsm8k_choose_task_and_base` copies the six deployable files of the base model into a backend output directory;
 `gsm8k_smoke` and `gsm8k_train` run the pack's `train_grpo.py` as GPU jobs of the project's backend (`ctx.backend`,
 job.py `train_job`): smoke applies the MM-38 checks to the files the script writes at the top of /out, train hands the
-last checkpoint's six deployable files off as the candidate. Pack refusals use the rules `TXT-<n>`: TXT-1 training
-rows, TXT-2 base model, TXT-3 training output, TXT-4 job parameters (as job.py), TXT-5 recipe; smoke refusals MM-38.
+last checkpoint's six deployable files off as the candidate. `gsm8k_split_dev` sets a dev set aside from the released
+training rows and `gsm8k_find_weaknesses` runs the batch generator on it as a GPU job and writes the failure report
+(design 5.8). Pack refusals use the rules `TXT-<n>`: TXT-1 training rows, TXT-2 base model, TXT-3 training output,
+TXT-4 job parameters (as job.py), TXT-5 recipe, TXT-6 dev split and failure report; smoke refusals MM-38.
 """
 
 from __future__ import annotations
@@ -20,15 +22,18 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from gatedtrain.ainative.batch import PREDICTIONS, read_predictions, sampler_doc
 from gatedtrain.ainative.project import ArtifactRef
 from gatedtrain.ainative.stage import Proposal, StageContext
 from gatedtrain.ainative.trust_stages import SCHEMA_DEPLOYMENT, SCHEMA_MODEL_REF, SCHEMA_TRAIN_PART
+from gatedtrain.canonical import canonical_json, sha256_bytes
 from gatedtrain.errors import Problem, Refused
 from gatedtrain.ext import launch
 from gatedtrain.ext.smoke import GPU_MEM_LIMIT_GB
 
 from . import job as job_mod
-from .answer import label_ok, normalise
+from .answer import label_ok, normalise, score
+from .weakness import select_targets
 
 SCHEMA_VERSION = 1
 SCHEMA_PROFILE = "gatedtrain_pack_text_gsm8k.profile"
@@ -67,6 +72,18 @@ MEMORY_KEYS = ("device_used_gb_at_step_end", "torch_max_allocated_gb", "torch_ma
 MIN_SAMPLES = 8
 INPUTS_DIR = "train-inputs"
 BASE_DIR = "base-model"
+# The dev split and the dev-set error analysis (TXT-6).
+SCHEMA_DEV_SET = "gatedtrain_pack_text_gsm8k.dev_set"
+SCHEMA_FAILURE_REPORT = "gatedtrain_pack_text_gsm8k.failure_report"
+DEV_PERCENT = 20                        # of the released training rows, rounded down
+DEV_CAP = 500
+DEV_SEED = EVAL_SEEDS[0]                # the one sampling seed of the dev generation
+MIN_SUPPORT = 20                        # weakness.select_targets defaults (design 5.8)
+TARGETS_K = 2
+DEV_GPU_HOURS = 0.05
+DEV_TIME_LIMIT_S = 1800
+DEV_INPUTS_DIR = "dev-inputs"
+CODE_FILES = ("generate_vllm.py", "answer.py", "groups.py", "weakness.py")
 _CHECKPOINT = re.compile(r"checkpoint-([0-9]+)")
 _CHUNK = 1 << 20
 
@@ -792,4 +809,229 @@ class Train(_JobStage):
         if bad:
             return [Problem("TXT-3", "model.files", f"{', '.join(sorted(set(bad)))}: not the listed file readable by "
                             "other users", fix)]
+        return []
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Dev split and dev-set error analysis (TXT-6)
+# ---------------------------------------------------------------------------------------------------------------------
+
+def _rows_ok(rows: Any) -> bool:
+    return isinstance(rows, list) and bool(rows) and all(isinstance(r, dict) and isinstance(r.get("input"), str)
+                                                         and label_ok(r.get("label")) for r in rows)
+
+
+def _input_sha256(text: str) -> str:
+    """The input hash of the intake (`sealed_eval.dedup`): sha256 of the canonical JSON of the input."""
+    return sha256_bytes(canonical_json(text))
+
+
+def split_dev(rows: list[dict], digest: str) -> tuple[list[dict], list[dict]]:
+    """(dev rows, rest rows) of the released training rows. The distinct inputs are ordered as the intake orders rows
+    for sealing (`sealed_eval.split_data`: sha256 of `<digest>:<input sha256>`, `digest` the intake data's
+    `sha256:`), and the first min(20 %, 500) of them, rounded down, are the dev rows `{input, label}` in that order.
+    The rest keeps the released order and every copy of an input outside the dev rows, none of a dev input."""
+    first: dict[str, dict] = {}
+    for r in rows:
+        first.setdefault(_input_sha256(r["input"]), r)
+    n_dev = min(len(first) * DEV_PERCENT // 100, DEV_CAP)
+    order = sorted(first, key=lambda h: hashlib.sha256(f"{digest}:{h}".encode()).hexdigest())
+    dev_ids = set(order[:n_dev])
+    dev = [{"input": first[h]["input"], "label": first[h]["label"]} for h in order[:n_dev]]
+    rest = [{"input": r["input"], "label": r["label"]} for r in rows if _input_sha256(r["input"]) not in dev_ids]
+    return dev, rest
+
+
+class SplitDev:
+    """The dev set for error analysis: min(20 %, 500) of the released training rows (the train part, which holds no
+    sealed row), chosen in the intake's hash order (`split_dev`), and the training rows without them (`train_rest`,
+    a train part the later stages train on). The dev rows are for error analysis only and never in `train_rest`."""
+
+    name = "gsm8k_split_dev"
+    version = "0.1"
+    inputs = {"train_part": SCHEMA_TRAIN_PART}
+    outputs = {"dev_set": SCHEMA_DEV_SET, "train_rest": SCHEMA_TRAIN_PART}
+    needs: frozenset[str] = frozenset()
+    params: frozenset[str] = frozenset()
+    trains = False
+
+    def _split(self, ctx: StageContext) -> tuple[dict, dict]:
+        tp = _read(ctx, "train_part", "TXT-6")
+        rows, digest = tp.get("rows"), tp.get("data_sha256")
+        if not _rows_ok(rows):
+            raise _refuse("TXT-6", "inputs.train_part.rows", "the training rows are missing, empty, malformed or "
+                          "have labels that are not numbers", "rerun the stage that writes the train part")
+        if not (isinstance(digest, str) and digest.startswith("sha256:")):
+            raise _refuse("TXT-6", "inputs.train_part.data_sha256", "the train part names no intake data digest, "
+                          "which keys the dev split's order", "rerun intake_seal")
+        dev, rest = split_dev(rows, digest)
+        if not dev or not rest:
+            raise _refuse("TXT-6", "inputs.train_part.rows", f"{len(rows)} training rows are too few for a dev set "
+                          f"of {DEV_PERCENT} % that leaves rows to train on",
+                          "add labelled examples (at least 5 distinct training rows)")
+        dev_rec = {**_meta(SCHEMA_DEV_SET), "n": len(dev), "percent": DEV_PERCENT, "cap": DEV_CAP,
+                   "order": "sha256(<data_sha256>:<input sha256>)", "data_sha256": digest,
+                   "train_part_sha256": ctx.inputs["train_part"].sha256, "use": "error analysis only", "rows": dev}
+        rest_rec = {"schema": SCHEMA_TRAIN_PART, "schema_version": tp.get("schema_version"), "n": len(rest),
+                    "n_duplicates_removed": tp.get("n_duplicates_removed"), "data_sha256": digest,
+                    "n_dev_excluded": len(dev), "rows": rest}
+        return dev_rec, rest_rec
+
+    def plan(self, ctx: StageContext) -> Proposal:
+        dev, rest = self._split(ctx)
+        return Proposal(self.name, f"set {dev['n']} of {dev['n'] + rest['n']} training rows aside as the dev set for "
+                        f"error analysis (never trained on); {rest['n']} rows remain for training", {},
+                        {"gpu_hours": 0.0, "n_dev": dev["n"]})
+
+    def run(self, ctx: StageContext, decision: dict) -> dict[str, ArtifactRef]:
+        dev, rest = self._split(ctx)
+        stage = ctx.stage or self.name
+        return {"dev_set": ctx.project.write_artifact(stage, "dev_set", dev, SCHEMA_DEV_SET),
+                "train_rest": ctx.project.write_artifact(stage, "train_rest", rest, SCHEMA_TRAIN_PART)}
+
+    def check(self, ctx: StageContext, outputs: dict[str, ArtifactRef]) -> list[Problem]:
+        fix = "rerun gsm8k_split_dev"
+        dev, rest = (ctx.project.read_artifact(outputs[k]) for k in ("dev_set", "train_rest"))
+        try:
+            want_dev, want_rest = self._split(ctx)
+        except Refused as exc:
+            return list(exc.problems)
+        if dev != want_dev:
+            return [Problem("TXT-6", "dev_set", "the dev set is not the split of the train part", fix)]
+        if rest != want_rest:
+            return [Problem("TXT-6", "train_rest", "the training rows are not the train part without the dev set",
+                            fix)]
+        if {r["input"] for r in dev["rows"]} & {r["input"] for r in rest["rows"]}:
+            return [Problem("TXT-6", "train_rest", "a dev row is among the training rows", fix)]
+        return []
+
+
+def code_hash() -> str:
+    """`sha256:` of the canonical JSON of the hashes of the files that make the failure report: the batch generator,
+    the scorer, the grouping and the target selection."""
+    return sha256_bytes(canonical_json({n: _sha256_path(job_mod.PACKAGE_DIR / n) for n in CODE_FILES}))
+
+
+def failure_analysis(dev_rows: list[dict], predictions: list[dict]) -> dict:
+    """The derived part of the failure report: each dev row scored by the pack's scorer (`answer.score`) on its
+    prediction (`predictions[i]` for dev row i), then grouped and the targets selected (`weakness.select_targets`)."""
+    rows = [{"item": {"input": r["input"], "label": r["label"]}, "correct": score(p["prediction"], r["label"]) == 1.0}
+            for r, p in zip(dev_rows, predictions, strict=True)]
+    sel = select_targets(rows, min_support=MIN_SUPPORT, k=TARGETS_K, seed=DEV_SEED)
+    n_errors = sum(1 for r in rows if not r["correct"])
+    return {"signal": sel["signal"], "groups": sel["groups"], "targets": sel["targets"], "n_dev": len(rows),
+            "n_errors": n_errors, "accuracy": round((len(rows) - n_errors) / len(rows), 6) if rows else 0.0}
+
+
+class FindWeaknesses(_JobStage):
+    """The dev-set error analysis (`signal` dev-errors): the pack's batch generator on the model `base` (the chain
+    head) over the dev set, one sampled seed (`DEV_SEED`) with the pack's deployed sampler, as one GPU job of the
+    project's backend (the owner's rootless Docker, no network, job.py `generate_job`). The predictions are scored on
+    the host by the pack's scorer and grouped (`groups.group_keys`); the targets are the weakest groups
+    (`weakness.select_targets`, `min_support` 20, `k` 2). vLLM's batching makes a sampled run not bit-reproducible, so
+    the report records the job and the hash of its predictions file, and `check` recomputes the report from that
+    file. The report holds the group table, the targets, counts, the seed and sampler, and the hashes of its inputs
+    and code: no item text and no model output."""
+
+    name = "gsm8k_find_weaknesses"
+    inputs = {"base": SCHEMA_MODEL_REF, "dev_set": SCHEMA_DEV_SET}
+    outputs = {"failure_report": SCHEMA_FAILURE_REPORT}
+    trains = False
+    gpu_hours_est = DEV_GPU_HOURS
+    RULE = "TXT-6"
+
+    def _dev(self, ctx: StageContext) -> list[dict]:
+        dev = _read(ctx, "dev_set", "TXT-6")
+        rows = dev.get("rows")
+        if not (_rows_ok(rows) and dev.get("n") == len(rows)):
+            raise _refuse("TXT-6", "inputs.dev_set.rows", "the dev rows are missing, empty or malformed",
+                          "rerun gsm8k_split_dev")
+        return rows
+
+    def _estimate(self) -> dict:
+        return {"gpu_hours": self.gpu_hours_est}
+
+    def plan(self, ctx: StageContext) -> Proposal:
+        p = self._params(ctx)
+        self._base(ctx, hashes=False)
+        n = len(self._dev(ctx))
+        return Proposal(self.name, f"generate answers to the {n} dev rows with the model under test in {p['image']} "
+                        f"(one seed, {DEV_SEED}, the deployed sampler), score them and name the weakest groups", {},
+                        self._estimate())
+
+    def run(self, ctx: StageContext, decision: dict) -> dict[str, ArtifactRef]:
+        p = self._params(ctx)
+        model_dir = self._base(ctx, hashes=True)
+        dev = self._dev(ctx)
+        backend = _backend(ctx, self.name)
+        digest = ctx.inputs["dev_set"].sha256.removeprefix("sha256:")[:12]
+        inputs = backend.new_output_dir(f"{DEV_INPUTS_DIR}-{digest}")
+        _write_bytes(inputs / "items.jsonl", b"".join(canonical_json({"item_id": i, "input": r["input"]}) + b"\n"
+                                                      for i, r in enumerate(dev)))
+        _write_bytes(inputs / "sampler.json", canonical_json(sampler_doc(dict(SAMPLER), [DEV_SEED])))
+        _write_bytes(inputs / "generate_vllm.py", job_mod.GENERATE_SCRIPT.read_bytes())
+        j = job_mod.generate_job(image=p["image"], python_dir=p["python_dir"], inputs_dir=inputs, model_dir=model_dir,
+                                 seed=DEV_SEED, gpu_hours_est=self.gpu_hours_est, time_limit_s=DEV_TIME_LIMIT_S,
+                                 runtime_dir=p["runtime_dir"])
+        j = dataclasses.replace(j, output_dir=str(backend.new_output_dir(j.label, key=j.key())))
+        job_id = backend.submit(j)
+        status = backend.wait(job_id, poll_s=JOB_POLL_S)
+        if status.state != "succeeded":
+            raise _refuse("TXT-6", "find_weaknesses.job", f"the dev generation job {job_id} ended {status.state}"
+                          + (f" ({status.reason})" if status.reason else ""),
+                          "read `gatedtrain project job logs`, fix the cause and run the stage again")
+        sha, predictions = self._predictions(backend, job_id, len(dev))
+        report = {**_meta(SCHEMA_FAILURE_REPORT), **failure_analysis(dev, predictions), "seed": DEV_SEED,
+                  "sampler": dict(SAMPLER), "min_support": MIN_SUPPORT, "k": TARGETS_K, "code_hash": code_hash(),
+                  "base_sha256": ctx.inputs["base"].sha256, "dev_set_sha256": ctx.inputs["dev_set"].sha256,
+                  "job_id": job_id, "predictions_sha256": sha}
+        return {"failure_report": ctx.project.write_artifact(ctx.stage or self.name, "failure_report", report,
+                                                             SCHEMA_FAILURE_REPORT)}
+
+    @staticmethod
+    def _predictions(backend: Any, job_id: str, n: int) -> tuple[str, list[dict]]:
+        """(sha256 of predictions.jsonl, its predictions in dev order) of the succeeded job, the file checked against
+        the backend's listing before and after it is read (`batch.read_predictions`: canonical lines, one per item)."""
+        arts = backend.artifacts(job_id)
+        listed = {f["path"]: f["sha256"] for f in arts["files"]}
+        if set(listed) != {PREDICTIONS}:
+            raise _refuse("TXT-6", "find_weaknesses.predictions", f"the job {job_id} wrote {len(listed)} files, "
+                          f"not only {PREDICTIONS}", "rerun the stage with the pack's generate_vllm.py")
+        top = Path(arts["output_dir"])
+        predictions = read_predictions(top, n, [DEV_SEED])
+        if _sha256_path(top / PREDICTIONS, follow=False) != listed[PREDICTIONS]:
+            raise _refuse("TXT-6", "find_weaknesses.predictions", f"{PREDICTIONS} changed after the job ended",
+                          "rerun the stage")
+        return listed[PREDICTIONS], predictions
+
+    def check(self, ctx: StageContext, outputs: dict[str, ArtifactRef]) -> list[Problem]:
+        fix = "rerun gsm8k_find_weaknesses"
+        r = ctx.project.read_artifact(outputs["failure_report"])
+
+        def bad(field_: str, message: str) -> list[Problem]:
+            return [Problem("TXT-6", f"failure_report.{field_}", message, fix)]
+        fixed = {"schema": SCHEMA_FAILURE_REPORT, "schema_version": SCHEMA_VERSION, "seed": DEV_SEED,
+                 "sampler": SAMPLER, "min_support": MIN_SUPPORT, "k": TARGETS_K, "code_hash": code_hash(),
+                 "base_sha256": ctx.inputs["base"].sha256, "dev_set_sha256": ctx.inputs["dev_set"].sha256}
+        if not isinstance(r, dict):
+            return bad("schema", "the report is not an object")
+        for key, want in fixed.items():
+            if r.get(key) != want:
+                return bad(key, f"{key} is not this stage's (its inputs, seed, sampler or code)")
+        if ctx.backend is None:
+            return bad("job_id", "the job backend is needed to re-read the predictions")
+        try:
+            dev = self._dev(ctx)
+            sha, predictions = self._predictions(ctx.backend, r.get("job_id"), len(dev))
+        except (Refused, KeyError, TypeError, ValueError, OSError):
+            return bad("job_id", "the report's job has no readable predictions for this dev set")
+        if sha != r.get("predictions_sha256"):
+            return bad("predictions_sha256", "the predictions file is not the one the report was made from")
+        derived = failure_analysis(dev, predictions)
+        changed = sorted(k for k, v in derived.items() if r.get(k) != v)
+        if changed:
+            return bad(changed[0], f"{', '.join(changed)} differ from the predictions' analysis")
+        extra = sorted(set(r) - set(fixed) - set(derived) - {"job_id", "predictions_sha256"})
+        if extra:
+            return bad(extra[0], f"the report holds fields it does not define: {', '.join(extra)}")
         return []

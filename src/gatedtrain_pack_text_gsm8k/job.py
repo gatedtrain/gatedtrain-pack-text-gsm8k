@@ -49,6 +49,7 @@ BUILD = ("cd <runtime>; env -u UV_COMPILE_BYTECODE UV_PROJECT_ENVIRONMENT=$PWD/.
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 TRAIN_SCRIPT = PACKAGE_DIR / "train_grpo.py"
+GENERATE_SCRIPT = PACKAGE_DIR / "generate_vllm.py"
 PROMPT_FILE = PACKAGE_DIR / "prompt.txt"
 LOCK_FILE = PACKAGE_DIR / "runtime" / "uv.lock"
 
@@ -213,6 +214,11 @@ def train_job(*, profile: str, image: str, python_dir: Path, inputs_dir: Path, b
         training_seed=seed,
         profile=profile,
     )
+    return _counted(job)
+
+
+def _counted(job: Job) -> Job:
+    """`job`, or Refused (TXT-4) when its read-only inputs hold more entries than the job key's limit."""
     limit = backend.MAX_INPUT_ENTRIES
     count = input_entries(job.mounts)
     if count > limit:
@@ -221,3 +227,40 @@ def train_job(*, profile: str, image: str, python_dir: Path, inputs_dir: Path, b
                        f"build the runtime venv without bytecode (no --compile-bytecode, UV_COMPILE_BYTECODE unset): "
                        f"{BUILD}")
     return job
+
+
+def generate_job(*, image: str, python_dir: Path, inputs_dir: Path, model_dir: Path, seed: int, gpu_hours_est: float,
+                 time_limit_s: int, runtime_dir: Path | None = None) -> Job:
+    """The dev-set generation job (`gsm8k_find_weaknesses`): the pack's batch generator `generate_vllm.py`, the script
+    the keeper runs for the sealed evaluation, on the model in `model_dir`, with the training runtime's venv (the same
+    vLLM, transformers and torch pins as the keeper's eval venv) in the same image and under the same launch rules as
+    the training job: inputs read-only, /out the only writable mount, /tmp a tmpfs, no network. `inputs_dir` holds
+    `items.jsonl` and `sampler.json` (the keeper's formats, `gatedtrain.ainative.batch`) and `generate_vllm.py`; the
+    output is `/out/predictions.jsonl`. `seed` is the one sampling seed, also recorded as the job's seed. Refused
+    (TXT-4) as `train_job`."""
+    runtime = check_runtime(runtime_dir)
+    python, inputs = Path(python_dir), Path(inputs_dir)
+    venv = f"{runtime}/.venv"
+    job = Job(
+        label="gsm8k-dev-generate",
+        adapter=NAME,
+        runtime={"kind": "venv_in_container", "image": image, "venv_lock": str(Path(runtime) / "uv.lock")},
+        framework=dict(FRAMEWORK),
+        argv=(f"{venv}/bin/python", "/inputs/generate_vllm.py", "--items", "/inputs/items.jsonl",
+              "--sampler", "/inputs/sampler.json", "--model", "/inputs/model", "--out", "/out"),
+        env=dict(ENV),
+        mounts=(Mount(runtime, runtime), Mount(str(python), str(python)),
+                Mount(str(inputs / "items.jsonl"), "/inputs/items.jsonl"),
+                Mount(str(inputs / "sampler.json"), "/inputs/sampler.json"),
+                Mount(str(inputs / "generate_vllm.py"), "/inputs/generate_vllm.py"),
+                Mount(str(Path(model_dir)), "/inputs/model")),
+        output_dir="",
+        output_container="/out",
+        tmpfs=("/tmp",),
+        network="none",
+        gpu=True,
+        time_limit_s=time_limit_s,
+        gpu_hours_est=gpu_hours_est,
+        training_seed=seed,
+    )
+    return _counted(job)

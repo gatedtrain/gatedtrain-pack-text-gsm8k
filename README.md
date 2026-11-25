@@ -134,7 +134,7 @@ What the pack registers with gatedtrain:
 | Entry point group | Name | Object |
 |---|---|---|
 | `gatedtrain.scenarios` | `text-gsm8k` | `scenario.py` `SCENARIO`: the batch generator `text_gsm8k_vllm`, the scorer `gsm8k_answer`, `pipeline.yaml` |
-| `gatedtrain.stages` | `gsm8k_profile_data`, `gsm8k_choose_task_and_base`, `gsm8k_build_train_set`, `gsm8k_write_recipe`, `gsm8k_smoke`, `gsm8k_train` | `stages.py` |
+| `gatedtrain.stages` | `gsm8k_profile_data`, `gsm8k_choose_task_and_base`, `gsm8k_build_train_set`, `gsm8k_write_recipe`, `gsm8k_smoke`, `gsm8k_train`; for self-rewriting campaigns `gsm8k_split_dev` (a dev set for error analysis, kept out of training) and `gsm8k_find_weaknesses` (the dev-set failure report, one GPU job) | `stages.py` |
 | `gatedtrain.adapters` | `text-gsm8k-grpo` | `adapter.py` `PLUGIN`: the training job's trainer row and the evaluator row |
 | console script | `gatedtrain-pack-text-gsm8k-data` | `data.py`: GSM8K rows to the intake format |
 
