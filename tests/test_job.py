@@ -19,7 +19,8 @@ from gatedtrain_pack_text_gsm8k import adapter, job
 
 IMAGE = ("docker.io/nvidia/cuda:13.0.3-devel-ubuntu24.04"
          "@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266")
-LOCK_SHA256 = "392e60284236dd963a52a15bcd684fc225e5b7492f5c482108f64f7328cd68e7"
+# The recipe's runtime lock plus peft (the LoRA update, gsm8k_update_lora).
+LOCK_SHA256 = "5745e04e2b9f47ae0db26921cc6c01a110fbe68f01a0de327dd158ab5cf0c438"
 FAKE_GID = 2**31 - 3                     # the owner's primary group: no Docker socket's group on any host
 TREE = "cpython-3.12.16-linux-x86_64-gnu"
 RECIPE_ENV = {

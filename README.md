@@ -134,7 +134,7 @@ What the pack registers with gatedtrain:
 | Entry point group | Name | Object |
 |---|---|---|
 | `gatedtrain.scenarios` | `text-gsm8k` | `scenario.py` `SCENARIO`: the batch generator `text_gsm8k_vllm`, the scorer `gsm8k_answer`, `pipeline.yaml` |
-| `gatedtrain.stages` | `gsm8k_profile_data`, `gsm8k_choose_task_and_base`, `gsm8k_build_train_set`, `gsm8k_write_recipe`, `gsm8k_smoke`, `gsm8k_train`; for self-rewriting campaigns `gsm8k_split_dev` (a dev set for error analysis, kept out of training) and `gsm8k_find_weaknesses` (the dev-set failure report, one GPU job) and `gsm8k_build_targeted_train_set` (the round's training mix: target-group rows up to a capped share (default 40 %, at most 50 %, replay rows in a target group included), the rest, replay rows up to 10 %, no repeated row) | `stages.py` |
+| `gatedtrain.stages` | `gsm8k_profile_data`, `gsm8k_choose_task_and_base`, `gsm8k_build_train_set`, `gsm8k_write_recipe`, `gsm8k_smoke`, `gsm8k_train`; for self-rewriting campaigns `gsm8k_split_dev` (a dev set for error analysis, kept out of training) and `gsm8k_find_weaknesses` (the dev-set failure report, one GPU job) and `gsm8k_build_targeted_train_set` (the round's training mix: target-group rows up to a capped share (default 40 %, at most 50 %, replay rows in a target group included), the rest, replay rows up to 10 %, no repeated row) and `gsm8k_update_lora` (the LoRA update: the recipe's GRPO run with a LoRA adapter, profile `lora_full` or `lora_smoke`; the job merges the adapter into the base weights and the candidate is the merged full-weights directory, the adapter stays in the job output; not yet run on a GPU) | `stages.py` |
 | `gatedtrain.adapters` | `text-gsm8k-grpo` | `adapter.py` `PLUGIN`: the training job's trainer row and the evaluator row |
 | console script | `gatedtrain-pack-text-gsm8k-data` | `data.py`: GSM8K rows to the intake format |
 
@@ -172,7 +172,8 @@ Everything in this section runs as the owner. The paths are examples; `/srv/gate
    is); a directory with neither a `chat_template.jinja` nor a non-empty string `chat_template` is refused.
 
 2. Build the training runtime venv with a uv-managed CPython 3.12. The runtime directory holds the pack's copies of
-   `runtime/pyproject.toml` and `runtime/uv.lock` (the recipe's lock). Copy them out of the installed package into a
+   `runtime/pyproject.toml` and `runtime/uv.lock` (the recipe's lock plus `peft` 0.21.2 for `gsm8k_update_lora`;
+   a venv built from the recipe's lock alone is refused). Copy them out of the installed package into a
    directory of yours, **and** set `runtime_dir` in the `[packs.text-gsm8k]` table of your host file
    (`~/.config/gatedtrain/host.toml`) to that directory (the default is the package's own `runtime/`). The adapter reads
    the host file and `<runtime>/.venv/pyvenv.cfg` when it is imported, so the venv must exist before that process

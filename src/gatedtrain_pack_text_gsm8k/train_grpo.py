@@ -61,6 +61,23 @@ DEFAULT_MODEL = "/inputs/base-model"
 # lists the sha256 of every completion of its row (`completion_sha256`).
 DEFAULT_TRAIN = "/inputs/train.jsonl"
 DEFAULT_PROMPT = "/inputs/prompt.txt"
+# LoRA (the pack's update stage gsm8k_update_lora; job.py PROFILES lora_smoke and lora_full pass the values): with
+# --lora-rank, --lora-alpha and --lora-targets the trainer gets a peft.LoraConfig (`peft_config`, trl 1.16.0
+# grpo_trainer.py:433-476 wraps the model with get_peft_model). Everything else is the full-parameter run's. TRL
+# handles the colocated vLLM itself: before each weight sync it wakes the sleeping engine's weights
+# (trl/generation/vllm_generation.py:489-492), merges the adapter into the policy, pushes the merged weights under
+# vLLM's names and unmerges again (:443-469); with beta 0 there is no reference model (grpo_trainer.py:984-986). That
+# path, PEFT with colocated vLLM in sleep mode, has not been run with this script (the GPU task G1 runs it first).
+# TRL saves a PEFT model's adapter only in checkpoint-<N>/ (transformers trainer.py:3995-4012 saves the unwrapped
+# PeftModel). After the last step `save_lora_outputs` writes the adapter to ADAPTER_DIR (for audit) and the merged
+# full weights, with the tokenizer files, to MERGED_DIR; the stage hands off MERGED_DIR only.
+ADAPTER_DIR = "adapter"
+MERGED_DIR = "merged"
+# Fixed LoraConfig values. use_rslora False and fan_in_fan_out False make peft's merge W + (alpha / r) * (B @ A)
+# (lora_merge.py); dropout 0.0 and bias "none" are peft's defaults (peft 0.21.2 tuners/lora/config.py:653-660);
+# CAUSAL_LM makes get_peft_model return a PeftModelForCausalLM.
+LORA_FIXED = {"lora_dropout": 0.0, "bias": "none", "use_rslora": False, "fan_in_fan_out": False,
+              "task_type": "CAUSAL_LM"}
 # pack: end
 ROWS_PER_SHARD = 500  # export.json "rows_per_shard"; train.jsonl is shard-00000 ... shard-00014 concatenated
 
@@ -335,9 +352,19 @@ def parse_args(argv=None):
     p.add_argument("--no-sample-log", action="store_true", help="skip samples.jsonl (MM-27)")
     p.add_argument("--dry-run", action="store_true", help="build config and dataset, write run_args.json, stop")
     p.add_argument("--self-test-reward", action="store_true")
+    # pack: begin
+    p.add_argument("--lora-rank", type=int, help="LoRA rank r (with --lora-alpha and --lora-targets)")
+    p.add_argument("--lora-alpha", type=int, help="LoRA alpha (peft lora_alpha); the merge scale is alpha / rank")
+    p.add_argument("--lora-targets", help="comma-separated module names the adapter wraps, e.g. q_proj,v_proj")
+    # pack: end
     args = p.parse_args(argv)
     if not args.self_test_reward and (args.profile is None or args.out is None):
         p.error("--profile and --out are required")
+    # pack: begin
+    lora = (args.lora_rank, args.lora_alpha, args.lora_targets)
+    if any(v is not None for v in lora) and not all(v is not None for v in lora):
+        p.error("--lora-rank, --lora-alpha and --lora-targets are given together or not at all")
+    # pack: end
     return args
 
 
@@ -356,7 +383,54 @@ def resolve_settings(args) -> dict:
         raise SystemExit("max_steps must be a multiple of save_steps so the last step is a cut")
     # One generation batch per optimizer step: steps_per_generation defaults to gradient_accumulation_steps
     s["gradient_accumulation_steps"] = completions // s["per_device_train_batch_size"]
+    # pack: begin
+    if args.lora_rank is not None:
+        s["lora"] = lora_settings(args.lora_rank, args.lora_alpha, args.lora_targets)
+    # pack: end
     return s
+
+
+# pack: begin
+def lora_settings(rank: int, alpha: int, targets: str) -> dict:
+    """The peft.LoraConfig keyword arguments for the LoRA flags; SystemExit for a rank or alpha below 1 or a target
+    that is not a plain module name."""
+    names = targets.split(",")
+    if rank < 1 or alpha < 1:
+        raise SystemExit(f"--lora-rank {rank} and --lora-alpha {alpha} must be at least 1")
+    if not all(n.isascii() and n.isidentifier() for n in names):
+        raise SystemExit(f"--lora-targets {targets!r} is not a comma-separated list of module names")
+    return {"r": rank, "lora_alpha": alpha, "target_modules": names, **LORA_FIXED}
+
+
+def build_peft_config(lora: dict):
+    from peft import LoraConfig
+
+    return LoraConfig(**lora)
+
+
+def save_lora_outputs(trainer, out: Path) -> None:
+    """After the last step of a LoRA run: the adapter in `out/ADAPTER_DIR` (PeftModel.save_pretrained, peft 0.21.2
+    peft_model.py:238: adapter_config.json and adapter_model.safetensors) for audit, then the merged full weights in
+    `out/MERGED_DIR`: peft's merge_and_unload (tuners/tuners_utils.py:742, not in place: it returns the base model with
+    the adapter merged) saved with save_pretrained and the tokenizer's save_pretrained, the two calls with which the
+    trainer saves a full-parameter cut (transformers trainer.py `_save`, :3988-4015), so the merged directory has the
+    full-parameter cut's deployable files. The merged files are written into `MERGED_DIR.partial` and renamed, so a
+    MERGED_DIR always is complete; both directories are made world-readable as the cuts are. SystemExit when either
+    already exists (a rerun after a preemption starts from an empty --out, `prepare_out`)."""
+    adapter, merged = out / ADAPTER_DIR, out / MERGED_DIR
+    partial = out / f"{MERGED_DIR}.partial"
+    taken = [str(d) for d in (adapter, merged, partial) if os.path.lexists(d)]
+    if taken:
+        raise SystemExit(f"{', '.join(taken)} already exist(s); the LoRA outputs are written once per attempt")
+    model = trainer.accelerator.unwrap_model(trainer.model)
+    model.save_pretrained(str(adapter))
+    chmod_checkpoint(adapter)
+    full = model.merge_and_unload()
+    full.save_pretrained(str(partial))
+    trainer.processing_class.save_pretrained(str(partial))
+    chmod_checkpoint(partial)
+    partial.rename(merged)
+# pack: end
 
 
 def build_config(s: dict, out: Path, dry_run: bool = False):
@@ -508,6 +582,9 @@ def main(argv=None) -> int:
         print("note: the run wraps past one epoch; samples.jsonl records the epoch", file=sys.stderr)
 
     config = build_config(settings, out, dry_run=args.dry_run)
+    # pack: begin
+    peft_config = build_peft_config(settings["lora"]) if "lora" in settings else None
+    # pack: end
     run_args = {
         "schema": "gatedtrain_mm.trl_grpo_run_args",
         "schema_version": "1.0",
@@ -536,6 +613,16 @@ def main(argv=None) -> int:
         "grpo_config": json.loads(json.dumps(config.to_dict(), default=str)),
         "created_at": utc_now(),
     }
+    # pack: begin
+    if peft_config is not None:
+        import peft
+
+        # LoraConfig keeps target_modules as a set (peft 0.21.2 tuners/lora/config.py:1015); written sorted.
+        run_args["peft_config"] = json.loads(json.dumps(
+            peft_config.to_dict(), default=lambda o: sorted(o) if isinstance(o, (set, frozenset)) else str(o)))
+        run_args["peft_version"] = peft.__version__
+        run_args["lora_outputs"] = {"adapter": ADAPTER_DIR, "merged": MERGED_DIR}
+    # pack: end
     (out / "run_args.json").write_text(json.dumps(run_args, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     if args.dry_run:
         print(json.dumps({"out": str(out), "rows": len(rows), "settings": settings}, indent=2))
@@ -553,9 +640,14 @@ def main(argv=None) -> int:
         train_dataset=dataset,
         # pack: begin
         callbacks=[make_memory_callback(out / "memory.jsonl"), make_chmod_callback()],
+        peft_config=peft_config,
         # pack: end
     )
     trainer.train()
+    # pack: begin
+    if peft_config is not None:
+        save_lora_outputs(trainer, out)
+    # pack: end
     append_jsonl(out / "attempts.jsonl", {"attempt": attempt, "finished_at": utc_now(),
                                           "global_step": int(trainer.state.global_step)})
     return 0

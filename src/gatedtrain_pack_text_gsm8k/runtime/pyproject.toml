@@ -23,6 +23,14 @@ dependencies = [
     # Same ANTLR runtime as NeMo RL 4f39fd8 (uv.lock:444-445), so math-verify's LaTeX parsing of the
     # `\boxed{gt}` gold answer runs the same generated parser as the Tier B training reward.
     "antlr4-python3-runtime==4.9.3",
+    # pack: begin
+    # gatedtrain-pack-text-gsm8k addition, not in the recipe: the LoRA update stage gsm8k_update_lora passes a
+    # peft.LoraConfig to TRL's GRPOTrainer and merges the adapter with peft's merge_and_unload.
+    # Provenance: peft 0.21.2 from PyPI (uploaded 2026-10-01, the newest release before exclude-newer below; trl
+    # 1.16.0 asks for peft>=0.13.0 in its `peft` extra), added on 2026-11-25 by an owner-approved `uv lock`
+    # resolution that changed no other pin and added no other package (tests/test_stages_update_lora.py checks it).
+    "peft==0.21.2",
+    # pack: end
 ]
 
 [tool.uv]

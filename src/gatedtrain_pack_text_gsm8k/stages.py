@@ -5,7 +5,9 @@
 job.py `train_job`): smoke applies the MM-38 checks to the files the script writes at the top of /out, train hands the
 last checkpoint's six deployable files off as the candidate. `gsm8k_split_dev` sets a dev set aside from the released
 training rows and `gsm8k_find_weaknesses` runs the batch generator on it as a GPU job and writes the failure report
-(design 5.8). Pack refusals use the rules `TXT-<n>`: TXT-1 training rows, TXT-2 base model, TXT-3 training output,
+(design 5.8). `gsm8k_update_lora` trains a LoRA adapter on the base as a GPU job and hands off the adapter merged into
+full weights (design 5.7).
+Pack refusals use the rules `TXT-<n>`: TXT-1 training rows, TXT-2 base model, TXT-3 training output,
 TXT-4 job parameters (as job.py), TXT-5 recipe, TXT-6 dev split and failure report, TXT-7 targeted training set; smoke refusals MM-38.
 """
 
@@ -92,6 +94,10 @@ TARGET_SHARE = Fraction(2, 5)           # [call] default share of target rows in
 MAX_TARGET_SHARE = Fraction(1, 2)
 REPLAY_SHARE = Fraction(1, 10)          # default and maximum share of replay rows
 MIN_TRAIN_ROWS = 2690                   # the plan's training rows at round MDE 0.05
+# The LoRA update (design 5.7): train_grpo.py's ADAPTER_DIR and MERGED_DIR (a test ties the names); the cut is the
+# merged full-weights directory, the adapter stays in the job output for audit.
+LORA_ADAPTER_DIR = "adapter"
+LORA_MERGED_DIR = "merged"
 _CHECKPOINT = re.compile(r"checkpoint-([0-9]+)")
 _CHUNK = 1 << 20
 
@@ -495,7 +501,9 @@ class WriteRecipe:
 
     def _recipe(self, ctx: StageContext) -> dict:
         return {**_meta(SCHEMA_RECIPE), "profile_steps": self._steps(ctx), "seed": TRAINING_SEED,
-                "gpu_hours": {p: v["gpu_hours_est"] for p, v in job_mod.PROFILES.items()},
+                # A round runs smoke and then train or update_lora; each LoRA profile's estimate is its full-parameter
+                # profile's (job.py), so the full-parameter profiles give the recipe's cost either way.
+                "gpu_hours": {p: job_mod.PROFILES[p]["gpu_hours_est"] for p in job_mod.FULL_PARAMETER_PROFILES},
                 "train_set_sha256": ctx.inputs["train_set"].sha256, **_package_hashes()}
 
     def plan(self, ctx: StageContext) -> Proposal:
@@ -596,12 +604,27 @@ class _JobStage:
                           "rerun gsm8k_build_train_set")
         return recipe, ts
 
-    def _estimate(self) -> dict:
-        return {"gpu_hours": job_mod.PROFILES[self.PROFILE]["gpu_hours_est"]}
+    def _estimate(self, profile: str | None = None) -> dict:
+        return {"gpu_hours": job_mod.PROFILES[profile or self.PROFILE]["gpu_hours_est"]}
 
-    def _run_job(self, ctx: StageContext) -> tuple[Any, str]:
-        """Write the job's inputs, build the job, ask for its output directory by its key, submit (a job of the same
-        key reattaches) and wait. The backend and the job id of a succeeded job."""
+    def _smoke_passed(self, ctx: StageContext) -> None:
+        s = _read(ctx, "smoke", "MM-38")
+        if s.get("verdict") != "PASS":
+            raise _refuse("MM-38", "inputs.smoke", "the smoke run did not pass", "rerun gsm8k_smoke")
+        for key in ("base", "train_set", "recipe"):
+            if s.get(f"{key}_sha256") != ctx.inputs[key].sha256:
+                raise _refuse("MM-38", "inputs.smoke", f"the smoke run passed with another {key} than this "
+                              "training run's", "rerun gsm8k_smoke on these inputs")
+        bound = s.get("memory_limit_gb")           # the bound it was judged against must still be one the owner allows
+        if not (_num(bound) and 0 < bound <= launch.owner_gpu_mem_limit_gb()):
+            raise _refuse("MM-38", "inputs.smoke", f"the smoke run was judged against a memory bound ({bound!r} GB) "
+                          "that the host's gpu_mem_limit_gb no longer allows", "rerun gsm8k_smoke")
+
+    def _run_job(self, ctx: StageContext, profile: str | None = None) -> tuple[Any, str]:
+        """Write the job's inputs, build the job of `profile` (default: the stage's PROFILE), ask for its output
+        directory by its key, submit (a job of the same key reattaches) and wait. The backend and the job id of a
+        succeeded job."""
+        profile = profile or self.PROFILE
         p = self._params(ctx)
         base_dir = self._base(ctx, hashes=True)
         recipe, ts = self._recipe(ctx)
@@ -611,14 +634,14 @@ class _JobStage:
         _write_bytes(inputs / "train.jsonl", train_jsonl(ts["rows"]))
         _write_bytes(inputs / "prompt.txt", job_mod.PROMPT_FILE.read_bytes())
         _write_bytes(inputs / "train_grpo.py", job_mod.TRAIN_SCRIPT.read_bytes())
-        j = job_mod.train_job(profile=self.PROFILE, image=p["image"], python_dir=p["python_dir"], inputs_dir=inputs,
+        j = job_mod.train_job(profile=profile, image=p["image"], python_dir=p["python_dir"], inputs_dir=inputs,
                               base_dir=base_dir, seed=recipe["seed"], runtime_dir=p["runtime_dir"],
                               cuda_arch=p.get("cuda_arch"))
         j = dataclasses.replace(j, output_dir=str(backend.new_output_dir(j.label, key=j.key())))
         job_id = backend.submit(j)
         status = backend.wait(job_id, poll_s=JOB_POLL_S)
         if status.state != "succeeded":
-            raise _refuse(self.RULE, f"{self.PROFILE}.job", f"the {self.PROFILE} training job {job_id} ended "
+            raise _refuse(self.RULE, f"{profile}.job", f"the {profile} training job {job_id} ended "
                           f"{status.state}" + (f" ({status.reason})" if status.reason else ""),
                           "read `gatedtrain project job logs`, fix the cause and run the stage again")
         return backend, job_id
@@ -761,19 +784,6 @@ class Train(_JobStage):
     PROFILE = "full"
     RULE = "TXT-3"
 
-    def _smoke_passed(self, ctx: StageContext) -> None:
-        s = _read(ctx, "smoke", "MM-38")
-        if s.get("verdict") != "PASS":
-            raise _refuse("MM-38", "inputs.smoke", "the smoke run did not pass", "rerun gsm8k_smoke")
-        for key in ("base", "train_set", "recipe"):
-            if s.get(f"{key}_sha256") != ctx.inputs[key].sha256:
-                raise _refuse("MM-38", "inputs.smoke", f"the smoke run passed with another {key} than this "
-                              "training run's", "rerun gsm8k_smoke on these inputs")
-        bound = s.get("memory_limit_gb")           # the bound it was judged against must still be one the owner allows
-        if not (_num(bound) and 0 < bound <= launch.owner_gpu_mem_limit_gb()):
-            raise _refuse("MM-38", "inputs.smoke", f"the smoke run was judged against a memory bound ({bound!r} GB) "
-                          "that the host's gpu_mem_limit_gb no longer allows", "rerun gsm8k_smoke")
-
     def plan(self, ctx: StageContext) -> Proposal:
         self._smoke_passed(ctx)
         p = self._params(ctx)
@@ -812,6 +822,124 @@ class Train(_JobStage):
             return list(exc.problems)
         if d.name != f"checkpoint-{m.get('checkpoint')}":
             return [Problem("TXT-3", "model.files", "the files are not those of the recorded checkpoint", fix)]
+        bad = _changed_files(m) + [Path(f["path"]).name for f in m["files"] if os.path.exists(f["path"])
+                                   and not os.lstat(f["path"]).st_mode & stat.S_IROTH]
+        if bad:
+            return [Problem("TXT-3", "model.files", f"{', '.join(sorted(set(bad)))}: not the listed file readable by "
+                            "other users", fix)]
+        return []
+
+
+def model_files_sha256(files: list[dict]) -> str:
+    """`sha256:` of a model's file set in the keeper's form: the sorted `[file name, sha256]` pairs (gatedtrain keeper
+    state `_declared_files`, the form of a campaign's chain head) as canonical JSON."""
+    return sha256_bytes(canonical_json(sorted([os.path.basename(str(f["path"])), f["sha256"]] for f in files)))
+
+
+class UpdateLora(_JobStage):
+    """The LoRA update method (design 5.7): the recipe's GRPO run with a LoRA adapter on the base (the round's chain
+    head), as a GPU job after a smoke PASS of the same inputs. Inside the job, after the last step, the training script
+    merges the adapter into the base weights (peft merge_and_unload, `train_grpo.py` `save_lora_outputs`; the formula
+    is `lora_merge.merge_lora`) and writes the merged full weights to `merged/` and the adapter to `adapter/`. The
+    candidate is the six deployable files of `merged/`, handed off by the backend: a full-weights directory the keeper
+    copies and hashes as any other model (design 5.3, I1). The adapter, the cuts and the optimizer state stay in the
+    job output for audit and are never listed. The model reference records the LoRA settings (`lora`) and
+    `update = {method: "lora", params_hash: sha256 of the canonical JSON of `lora`, base_files_sha256: the base's
+    file set in the keeper's form (`model_files_sha256`)}`.
+
+    The param `profile` is `lora_full` (default) or `lora_smoke` (job.py PROFILES; the same steps as the recipe's full
+    and smoke profiles). The base comes only from the `base` input, never from a param. Not run on a GPU yet: TRL GRPO
+    with a PEFT model on colocated vLLM is the task G1's first run (train_grpo.py, the LoRA comment)."""
+
+    name = "gsm8k_update_lora"
+    inputs = {"base": SCHEMA_MODEL_REF, "train_set": SCHEMA_TRAIN_SET, "recipe": SCHEMA_RECIPE,
+              "smoke": SCHEMA_SMOKE}
+    outputs = {"model": SCHEMA_MODEL_REF}
+    params = _JobStage.params | {"profile"}
+    trains = True
+    PROFILE = "lora_full"
+    RULE = "TXT-3"
+
+    def _profile(self, ctx: StageContext) -> str:
+        profile = ctx.params.get("profile", self.PROFILE)
+        if not (isinstance(profile, str) and profile in job_mod.LORA_PROFILES):
+            raise _refuse("TXT-4", "params.profile", f"profile {profile!r} is not a LoRA profile",
+                          f"leave profile out (default {self.PROFILE}) or set it to one of "
+                          f"{', '.join(job_mod.LORA_PROFILES)}")
+        return profile
+
+    @staticmethod
+    def _lora(profile: str, seed: Any) -> dict:
+        spec = job_mod.PROFILES[profile]
+        lora = spec["lora"]
+        return {"profile": profile, "script_profile": spec["script_profile"],
+                "steps": PROFILE_STEPS[spec["script_profile"]], "seed": seed, "rank": lora["rank"],
+                "alpha": lora["alpha"], "targets": list(lora["targets"]), "learning_rate": lora["learning_rate"]}
+
+    @staticmethod
+    def _update(lora: dict, base: dict) -> dict:
+        return {"method": "lora", "params_hash": sha256_bytes(canonical_json(lora)),
+                "base_files_sha256": model_files_sha256(base["files"])}
+
+    def plan(self, ctx: StageContext) -> Proposal:
+        self._smoke_passed(ctx)
+        profile = self._profile(ctx)
+        p = self._params(ctx)
+        self._base(ctx, hashes=False)
+        recipe, ts = self._recipe(ctx)
+        lora = self._lora(profile, recipe["seed"])
+        return Proposal(self.name, f"LoRA-train ({profile}: rank {lora['rank']}, alpha {lora['alpha']}, "
+                        f"{len(lora['targets'])} target module kinds, learning rate {lora['learning_rate']:g}) "
+                        f"{lora['steps']} GRPO steps on {ts['n']} rows in {p['image']}; the candidate is the adapter "
+                        "merged into the base's full weights", {}, self._estimate(profile))
+
+    def run(self, ctx: StageContext, decision: dict) -> dict[str, ArtifactRef]:
+        self._smoke_passed(ctx)
+        profile = self._profile(ctx)
+        backend, job_id = self._run_job(ctx, profile)
+        paths = {f["path"] for f in backend.artifacts(job_id)["files"]}
+        cut = [f"{LORA_MERGED_DIR}/{n}" for n in DEPLOYABLE]
+        missing = [n for n, path in zip(DEPLOYABLE, cut) if path not in paths]
+        if missing:
+            raise _refuse("TXT-3", f"update_lora.{LORA_MERGED_DIR}", f"the merged directory {LORA_MERGED_DIR}/ of job "
+                          f"{job_id} lacks {', '.join(missing)}",
+                          "fix the training script's LoRA save (save_lora_outputs) and run the stage again")
+        files = backend.hand_off(job_id, cut)
+        recipe, base = _read(ctx, "recipe", "TXT-5"), _read(ctx, "base", "TXT-2")
+        lora = self._lora(profile, recipe["seed"])
+        model = {**_meta(SCHEMA_MODEL_REF), "generator": GENERATOR, "label": "candidate", "job_id": job_id,
+                 "profile": profile, "lora": lora, "update": self._update(lora, base), "files": files}
+        return {"model": ctx.project.write_artifact(ctx.stage or self.name, "model", model, SCHEMA_MODEL_REF)}
+
+    def check(self, ctx: StageContext, outputs: dict[str, ArtifactRef]) -> list[Problem]:
+        fix = "rerun gsm8k_update_lora"
+        m = ctx.project.read_artifact(outputs["model"])
+        if m.get("generator") != GENERATOR or m.get("label") != "candidate":
+            return [Problem("TXT-3", "model", f"the model is not a {GENERATOR} candidate", fix)]
+        try:
+            d = _model_files(m, "model", "TXT-3", fix)
+        except Refused as exc:
+            return list(exc.problems)
+        if d.name != LORA_MERGED_DIR:
+            return [Problem("TXT-3", "model.files", f"the files are not the job's merged full weights "
+                            f"({LORA_MERGED_DIR}/)", fix)]
+        profile = m.get("profile")
+        if profile not in job_mod.LORA_PROFILES:
+            return [Problem("TXT-3", "model.profile", f"profile {profile!r} is not a LoRA profile", fix)]
+        try:
+            recipe, base = _read(ctx, "recipe", "TXT-5"), _read(ctx, "base", "TXT-2")
+        except Refused as exc:
+            return list(exc.problems)
+        lora = self._lora(profile, recipe.get("seed"))
+        if m.get("lora") != lora:
+            return [Problem("TXT-3", "model.lora", "the LoRA settings are not the profile's and the recipe's", fix)]
+        try:
+            update = self._update(lora, base)
+        except (KeyError, TypeError):
+            update = None
+        if update is None or m.get("update") != update:
+            return [Problem("TXT-3", "model.update", "the update record is not the LoRA settings' hash and the "
+                            "base's file set", fix)]
         bad = _changed_files(m) + [Path(f["path"]).name for f in m["files"] if os.path.exists(f["path"])
                                    and not os.lstat(f["path"]).st_mode & stat.S_IROTH]
         if bad:

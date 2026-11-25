@@ -19,7 +19,8 @@ from gatedtrain_pack_text_gsm8k import adapter
 
 PACKAGE = Path(gatedtrain_pack_text_gsm8k.__file__).resolve().parent
 SCRIPT = PACKAGE / "train_grpo.py"
-LOCK_SHA256 = "392e60284236dd963a52a15bcd684fc225e5b7492f5c482108f64f7328cd68e7"
+# The recipe's runtime lock plus peft (the LoRA update, gsm8k_update_lora).
+LOCK_SHA256 = "5745e04e2b9f47ae0db26921cc6c01a110fbe68f01a0de327dd158ab5cf0c438"
 PROMPT = ("Solve the following math problem step by step. Put your final numerical answer after 'The answer is'."
           "\n\nProblem: {}")
 RECIPE_ENV_NAMES = ("DO_NOT_TRACK", "FLASHINFER_WORKSPACE_BASE", "HF_HOME", "HF_HUB_OFFLINE", "HOME", "MASTER_ADDR",
@@ -114,10 +115,16 @@ class RuntimeFilesTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256((PACKAGE / "runtime" / "uv.lock").read_bytes()).hexdigest(), LOCK_SHA256)
 
     def test_runtime_pyproject_verbatim(self):
+        """The recipe's runtime pyproject.toml, plus only the pack's marked block (peft, for the LoRA update)."""
         recipe = os.environ.get("GATEDTRAIN_PACK_RECIPE_DIR")
         if not recipe:
             self.skipTest("set GATEDTRAIN_PACK_RECIPE_DIR to the recipe checkout")
-        self.assertEqual((PACKAGE / "runtime" / "pyproject.toml").read_bytes(),
+        lines = (PACKAGE / "runtime" / "pyproject.toml").read_text(encoding="utf-8").split("\n")
+        blocks = marked_blocks(lines)
+        self.assertEqual(len(blocks), 1)
+        (b, e), = blocks
+        self.assertIn('    "peft==0.21.2",', lines[b:e])
+        self.assertEqual("\n".join(lines[:b] + lines[e + 1:]).encode("utf-8"),
                          (Path(recipe) / "runtime" / "pyproject.toml").read_bytes())
 
     def test_prompt_file(self):

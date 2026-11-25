@@ -6,6 +6,9 @@ the lock files) mounted read-only at its own path, as is the interpreter tree th
 the venv, is the mount: the adapter row's credential-scan skip names `<runtime>/.venv`, and a scan skips a listed
 sub-directory of a mount but always walks the mount root (a venv holds library code named like `credentials`). The inputs are mounted read-only under /inputs: the training
 file, the prompt file, the script and the base model directory. The output is /out; /tmp is a tmpfs; no network.
+The LoRA profiles (`lora_smoke`, `lora_full`, for the update stage `gsm8k_update_lora`) run the same script and
+profile steps with the LoRA flags of `LORA`; the script then writes the merged full weights to /out/merged and the
+adapter to /out/adapter. The runtime lock holds `peft` for them (runtime/pyproject.toml says where it came from).
 
 The runtime directory `<runtime>` is the adapter's (adapter.py `RUNTIME`): the host file's `[packs.text-gsm8k] runtime_dir`
 (the variable `GATEDTRAIN_PACK_TEXT_GSM8K_RUNTIME` is a deprecated workaround), else this package's `runtime/`. It holds copies of `runtime/pyproject.toml` and `runtime/uv.lock`; the owner builds the
@@ -97,10 +100,30 @@ ENV = {
 }
 
 # train_grpo.py PROFILES: smoke 10 steps, full 100 steps, both 32 prompts x 8 generations per step.
-PROFILES = {
+_FULL_PARAMETER = {
     "smoke": {"gpu_hours_est": adapter.GPU_H_ESTIMATE["smoke"], "time_limit_s": 3600},
     "full": {"gpu_hours_est": adapter.GPU_H_ESTIMATE["full"], "time_limit_s": 14400},
 }
+FULL_PARAMETER_PROFILES = tuple(_FULL_PARAMETER)
+# The LoRA update (stages.UpdateLora, design 5.7). UNMEASURED ASSUMPTIONS, set before any LoRA run of this pack (the
+# GPU task G1 is the first): common LoRA-for-RL settings, recalled, not measured here and not checked against a source.
+# - rank 16: a small adapter (megabytes) that is still far above the rank RL updates are reported to need (rank 1 to 8
+#   is often enough for policy-gradient fine-tuning); alpha 32 = 2 x rank, the usual convention (merge scale 2).
+# - targets: every linear projection of a Qwen3 decoder layer, attention and MLP (transformers 5.17.0
+#   models/qwen3/modeling_qwen3.py:76-78, :225-234); LoRA on attention only is reported to fall behind full training.
+# - learning rate 5e-5 = 10 x the full-parameter 5e-6 (train_grpo.py COMMON): LoRA's best learning rate is commonly
+#   reported as about ten times the full-parameter one; warmup, schedule and every other setting stay the recipe's.
+LORA = {"rank": 16, "alpha": 32,
+        "targets": ("q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"),
+        "learning_rate": 5e-5}
+# A LoRA profile runs train_grpo.py's profile of the same steps (`script_profile`, also the job's launch profile) with
+# the LoRA flags. Its GPU-hour estimate and time limit are the full-parameter profile's: the per-step shape (32
+# prompts x 8 generations of at most 512 tokens on colocated vLLM) is the same, and the adapter trains fewer weights,
+# so the full-parameter values (the campaign plan records measured full-parameter runs of 0.07 GPU-h for smoke and
+# 0.51 for full, well inside them) should bound it. LoRA time itself is not measured.
+LORA_PROFILES = tuple(f"lora_{p}" for p in _FULL_PARAMETER)
+PROFILES = {**_FULL_PARAMETER,
+            **{f"lora_{p}": {**v, "script_profile": p, "lora": LORA} for p, v in _FULL_PARAMETER.items()}}
 
 
 def lock_sha256() -> str:
@@ -177,13 +200,14 @@ def valid_cuda_arch(value: object) -> bool:
 
 def train_job(*, profile: str, image: str, python_dir: Path, inputs_dir: Path, base_dir: Path, seed: int,
               runtime_dir: Path | None = None, cuda_arch: str | None = None) -> Job:
-    """The training job of `profile` (smoke or full). `inputs_dir` holds `train.jsonl`, `prompt.txt` and
-    `train_grpo.py`; `base_dir` is the base model directory; `python_dir` holds the interpreter tree the venv was made
-    from. `runtime_dir` defaults to the adapter's runtime directory and must be that directory. ValueError for another
-    profile; Refused (TXT-4) for a runtime directory `check_runtime` refuses, or read-only inputs over the job key's
-    entry limit. The runtime's `venv_lock` is `<runtime>/uv.lock`, the lock the venv was built from. `cuda_arch`, the
-    GPU architecture list of the owner's host, sets `TORCH_CUDA_ARCH_LIST` (left out when None); ValueError when it
-    is not a list of compute capabilities."""
+    """The training job of `profile` (smoke, full, lora_smoke or lora_full). `inputs_dir` holds `train.jsonl`,
+    `prompt.txt` and `train_grpo.py`; `base_dir` is the base model directory; `python_dir` holds the interpreter tree
+    the venv was made from. `runtime_dir` defaults to the adapter's runtime directory and must be that directory. A
+    LoRA profile runs the script's profile of the same steps with the LoRA flags and learning rate of `LORA`; the
+    job's launch profile is that script profile. ValueError for another profile; Refused (TXT-4) for a runtime
+    directory `check_runtime` refuses, or read-only inputs over the job key's entry limit. The runtime's `venv_lock` is
+    `<runtime>/uv.lock`, the lock the venv was built from. `cuda_arch`, the GPU architecture list of the owner's host,
+    sets `TORCH_CUDA_ARCH_LIST` (left out when None); ValueError when it is not a list of compute capabilities."""
     if profile not in PROFILES:
         raise ValueError(f"profile {profile!r} is not one of {', '.join(PROFILES)}")
     if cuda_arch is not None and not valid_cuda_arch(cuda_arch):
@@ -191,13 +215,19 @@ def train_job(*, profile: str, image: str, python_dir: Path, inputs_dir: Path, b
     runtime = check_runtime(runtime_dir)
     python, inputs = Path(python_dir), Path(inputs_dir)
     venv = f"{runtime}/.venv"             # the interpreter's venv; the mount is the runtime directory holding it
+    spec = PROFILES[profile]
+    script_profile = spec.get("script_profile", profile)
+    lora = spec.get("lora")
+    lora_argv = () if lora is None else (
+        "--lora-rank", str(lora["rank"]), "--lora-alpha", str(lora["alpha"]),
+        "--lora-targets", ",".join(lora["targets"]), "--learning-rate", repr(lora["learning_rate"]))
     job = Job(
         label=f"grpo-{profile}",
         adapter=NAME,
         runtime={"kind": "venv_in_container", "image": image, "venv_lock": str(Path(runtime) / "uv.lock")},
         framework=dict(FRAMEWORK),
-        argv=(f"{venv}/bin/python", "/inputs/train_grpo.py", "--profile", profile, "--out", "/out",
-              "--seed", str(seed)),
+        argv=(f"{venv}/bin/python", "/inputs/train_grpo.py", "--profile", script_profile, "--out", "/out",
+              "--seed", str(seed)) + lora_argv,
         env={**ENV, **({"TORCH_CUDA_ARCH_LIST": cuda_arch} if cuda_arch is not None else {})},
         mounts=(Mount(runtime, runtime), Mount(str(python), str(python)),
                 Mount(str(inputs / "train.jsonl"), "/inputs/train.jsonl"),
@@ -209,10 +239,10 @@ def train_job(*, profile: str, image: str, python_dir: Path, inputs_dir: Path, b
         tmpfs=("/tmp",),
         network="none",
         gpu=True,
-        time_limit_s=PROFILES[profile]["time_limit_s"],
-        gpu_hours_est=PROFILES[profile]["gpu_hours_est"],
+        time_limit_s=spec["time_limit_s"],
+        gpu_hours_est=spec["gpu_hours_est"],
         training_seed=seed,
-        profile=profile,
+        profile=script_profile,           # the launch profiles are smoke and full (gatedtrain ext launch PROFILES)
     )
     return _counted(job)
 
