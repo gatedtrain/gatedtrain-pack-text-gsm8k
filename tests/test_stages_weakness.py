@@ -50,6 +50,7 @@ class WeaknessLayout(_Layout):
         super().setUp()
         self.gen_mode = "rule"
         self.gen_specs = []
+        self.vllm_record = Path(self.tmp) / "fakevllm-record.jsonl"
         self.labels = {}
 
     # -- the fake batch generator job -----------------------------------------------------------------------------
@@ -67,7 +68,8 @@ class WeaknessLayout(_Layout):
             cmd = [sys.executable, str(host_path("/inputs/generate_vllm.py"))]
             for flag in ("--items", "--sampler", "--model", "--out"):
                 cmd += [flag, str(arg(flag))]
-            env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(FAKE_VLLM), "HOME": str(self.tmp)}
+            env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(FAKE_VLLM), "HOME": str(self.tmp),
+                   "FAKEVLLM_RECORD": str(self.vllm_record)}
             proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=60)
             sys.stdout.write(proc.stdout + proc.stderr)
             return proc.returncode
@@ -110,7 +112,16 @@ class DeclarationTests(unittest.TestCase):
         self.assertEqual(FindWeaknesses.inputs, {"base": SCHEMA_MODEL_REF, "dev_set": stages.SCHEMA_DEV_SET})
         self.assertEqual(FindWeaknesses.outputs, {"failure_report": "gatedtrain_pack_text_gsm8k.failure_report"})
         self.assertEqual((FindWeaknesses.needs, FindWeaknesses.trains), (frozenset({"gpu"}), False))
-        self.assertEqual(FindWeaknesses.gpu_hours_est, 0.05)
+        self.assertEqual(FindWeaknesses.gpu_hours_est, stages.DEV_GPU_HOURS)
+
+    def test_dev_estimate_covers_greedy_one_request_at_a_time(self):
+        # The 0.2.0 determinism probe (README "Decoding"): two greedy passes over 399 items with max_num_seqs=1 took
+        # 17 min 42 s for the base model. The dev generation is one pass over at most DEV_CAP items.
+        seconds_per_item = (17 * 60 + 42) / (2 * 399)
+        need_s = stages.DEV_CAP * seconds_per_item
+        self.assertGreaterEqual(stages.DEV_GPU_HOURS * 3600, need_s)
+        self.assertGreaterEqual(stages.DEV_TIME_LIMIT_S, 2 * need_s)          # at least twice the probe's pace
+        self.assertEqual(stages.SAMPLER, stages.DECODINGS["greedy"][0])
 
 
 class SplitDevTests(WeaknessLayout):
@@ -169,6 +180,13 @@ class FindWeaknessesTests(WeaknessLayout):
         by_container = {m.container: Path(m.host) for m in spec.mounts}
         self.assertEqual(json.loads(by_container["/inputs/sampler.json"].read_text()),
                          {"sampler": SAMPLER, "seeds": [stages.DEV_SEED]})
+        self.assertEqual(SAMPLER["decoding"], "greedy")
+        # 0.2.0's generator decodes greedily one request at a time, prefix caching off, and passes no seed to vLLM.
+        events = [json.loads(x) for x in self.vllm_record.read_text(encoding="utf-8").split("\n") if x]
+        [llm] = [e for e in events if e["event"] == "llm"]
+        self.assertEqual((llm["kwargs"]["max_num_seqs"], llm["kwargs"]["enable_prefix_caching"]), (1, False))
+        [gen] = [e for e in events if e["event"] == "generate"]
+        self.assertEqual((gen["sampling"]["temperature"], gen["sampling"]["seed"]), (0.0, None))
         self.assertEqual(by_container["/inputs/generate_vllm.py"].read_bytes(),
                          (Path(stages.__file__).parent / "generate_vllm.py").read_bytes())
         [job_id] = self.job_ids()
@@ -185,7 +203,7 @@ class FindWeaknessesTests(WeaknessLayout):
         self.assertEqual(len(self.gen_specs), 1)
         self.assertEqual(again["failure_report"].sha256, out["failure_report"].sha256)
         plan = FindWeaknesses().plan(self.ctx("find_weaknesses", ctx.inputs, self.params, gpu=True, planning=True))
-        self.assertEqual(plan.estimate["gpu_hours"], 0.05)
+        self.assertEqual(plan.estimate["gpu_hours"], stages.DEV_GPU_HOURS)
 
     def test_failure_report_matches_select_targets(self):
         ctx, out, split = self.weaknesses(rows_for(600))
@@ -233,7 +251,7 @@ class FindWeaknessesTests(WeaknessLayout):
             "targets": {**report, "targets": list(reversed(report["targets"])) + ["question_len_bucket=long"]},
             "groups": {**report, "groups": [{**g0, "errors": g0["errors"] + 1}] + report["groups"][1:]},
             "seed": {**report, "seed": report["seed"] + 1},
-            "sampler": {**report, "sampler": {**SAMPLER, "temperature": 0.0}},
+            "sampler": {**report, "sampler": dict(stages.SAMPLED_SAMPLER)},    # the other decoding of the pack
             "base": {**report, "base_sha256": "sha256:" + "0" * 64},
             "job": {**report, "job_id": "j-unknown"},
             "n_dev": {**report, "n_dev": report["n_dev"] - 1},

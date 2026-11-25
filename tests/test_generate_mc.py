@@ -9,8 +9,9 @@ from pathlib import Path
 from gatedtrain_pack_text_gsm8k import generate_vllm as gen
 
 FIXTURES = Path(__file__).parent / "fixtures"
-# Recorded from the generator BEFORE the sentinel change (0.1.0 behaviour): sha256 over every GSM8K fixture question's
-# formatted prompt (utf-8, each followed by one NUL byte), and over the bare template.
+# Recorded from the generator BEFORE the sentinel change (0.1.0 behaviour), and derived again from the public 0.2.0
+# generator (same values: 0.2.0 changed the engine and sampling arguments, not the prompt): sha256 over every GSM8K
+# fixture question's formatted prompt (utf-8, each followed by one NUL byte), and over the bare template.
 ANCHOR_CORPUS_SHA256 = "9ad1293adf42ba7512c96d10f927040663050cd0feacfac932d839aab8a56594"
 ANCHOR_TEMPLATE_SHA256 = "1d67598989ff8bbffbf52e9a9a4312a2c308a2f3f5090965b69fe5d07f50cb28"
 BODY = "Which gas is most abundant?\nA. Oxygen\nB. Nitrogen\nC. Argon\nD. Neon"
@@ -64,26 +65,40 @@ class ScriptTests(unittest.TestCase):
     """The script itself sends the built prompt to the chat template (stand-in vLLM)."""
 
     def test_script_uses_build_prompt(self):
+        """Both decodings of the pack (0.2.0: greedy by default, sampled kept) send the built prompts; the greedy
+        sampler runs vLLM one request at a time with prefix caching off and passes no seed."""
         import os, subprocess, sys, tempfile, shutil
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        (tmp / "out").mkdir()
-        (tmp / "model").mkdir()
-        items = [{"item_id": 0, "input": "What is 2 + 3?"}, {"item_id": 1, "input": f"{gen.MC4_SENTINEL}\n{BODY}"}]
-        (tmp / "items.jsonl").write_text("".join(json.dumps(i) + "\n" for i in items), encoding="utf-8")
-        (tmp / "sampler.json").write_text(json.dumps({"sampler": {"name": "vllm", "temperature": 0.0, "top_p": 1.0,
-                                          "max_new_tokens": 64, "enable_thinking": False}, "seeds": [1]}))
-        record = tmp / "rec.jsonl"
-        env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(Path(__file__).parent / "fakevllm"),
-               "FAKEVLLM_RECORD": str(record), "HOME": str(tmp)}
-        res = subprocess.run([sys.executable, str(Path(gen.__file__)), "--items", str(tmp / "items.jsonl"),
-                              "--sampler", str(tmp / "sampler.json"), "--model", str(tmp / "model"),
-                              "--out", str(tmp / "out")], capture_output=True, text=True, env=env, cwd=tmp, timeout=60)
-        self.assertEqual(res.returncode, 0, res.stderr)
-        sent = [d["messages"][0]["content"] for d in map(json.loads, record.read_text().split("\n")[:-1])
-                if d["event"] == "chat_template"]
-        self.assertEqual(sent, [gen.PROMPT.format("What is 2 + 3?"), gen.MC_PROMPT.format(BODY)])
-
+        from gatedtrain_pack_text_gsm8k import stages
+        for decoding, (sampler, _) in stages.DECODINGS.items():
+            with self.subTest(decoding=decoding):
+                tmp = Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, tmp, True)
+                (tmp / "out").mkdir()
+                (tmp / "model").mkdir()
+                items = [{"item_id": 0, "input": "What is 2 + 3?"},
+                         {"item_id": 1, "input": f"{gen.MC4_SENTINEL}\n{BODY}"}]
+                (tmp / "items.jsonl").write_text("".join(json.dumps(i) + "\n" for i in items), encoding="utf-8")
+                (tmp / "sampler.json").write_text(json.dumps({"sampler": sampler, "seeds": [1]}))
+                record = tmp / "rec.jsonl"
+                env = {"PATH": os.environ.get("PATH", ""), "PYTHONPATH": str(Path(__file__).parent / "fakevllm"),
+                       "FAKEVLLM_RECORD": str(record), "HOME": str(tmp)}
+                res = subprocess.run([sys.executable, str(Path(gen.__file__)), "--items", str(tmp / "items.jsonl"),
+                                      "--sampler", str(tmp / "sampler.json"), "--model", str(tmp / "model"),
+                                      "--out", str(tmp / "out")], capture_output=True, text=True, env=env, cwd=tmp,
+                                     timeout=60)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                events = [json.loads(x) for x in record.read_text().split("\n")[:-1]]
+                sent = [d["messages"][0]["content"] for d in events if d["event"] == "chat_template"]
+                self.assertEqual(sent, [gen.PROMPT.format("What is 2 + 3?"), gen.MC_PROMPT.format(BODY)])
+                [llm] = [d for d in events if d["event"] == "llm"]
+                [run] = [d for d in events if d["event"] == "generate"]
+                if decoding == "greedy":
+                    self.assertEqual((llm["kwargs"]["max_num_seqs"], llm["kwargs"]["enable_prefix_caching"]),
+                                     (1, False))
+                    self.assertEqual(run["sampling"]["seed"], None)
+                else:
+                    self.assertNotIn("max_num_seqs", llm["kwargs"])
+                    self.assertEqual(run["sampling"]["seed"], 1)
 
 if __name__ == "__main__":
     unittest.main()

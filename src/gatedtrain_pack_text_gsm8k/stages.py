@@ -84,10 +84,14 @@ SCHEMA_DEV_SET = "gatedtrain_pack_text_gsm8k.dev_set"
 SCHEMA_FAILURE_REPORT = "gatedtrain_pack_text_gsm8k.failure_report"
 DEV_PERCENT = 20                        # of the released training rows, rounded down
 DEV_CAP = 500
-DEV_SEED = EVAL_SEEDS[0]                # the one sampling seed of the dev generation
+DEV_SEED = EVAL_SEEDS[0]                # the one seed of the dev generation (recorded; greedy decoding ignores it)
 MIN_SUPPORT = 20                        # weakness.select_targets defaults (design 5.8)
 TARGETS_K = 2
-DEV_GPU_HOURS = 0.05
+# The dev generation runs the deployment sampler (SAMPLER, greedy by default), which 0.2.0's generator decodes one
+# request at a time (max_num_seqs 1). The 0.2.0 probe (README "Decoding") took 17 min 42 s for two passes over 399
+# items, about 1.33 s per item, so DEV_CAP items take about 11 min: 0.2 GPU hours covers it, and the time limit leaves
+# more than twice that pace for slower models or GPUs.
+DEV_GPU_HOURS = 0.2
 DEV_TIME_LIMIT_S = 1800
 DEV_INPUTS_DIR = "dev-inputs"
 CODE_FILES = ("generate_vllm.py", "answer.py", "groups.py", "weakness.py")
@@ -1484,10 +1488,11 @@ def failure_analysis(dev_rows: list[dict], predictions: list[dict]) -> dict:
 
 class FindWeaknesses(_JobStage):
     """The dev-set error analysis (`signal` dev-errors): the pack's batch generator on the model `base` (the chain
-    head) over the dev set, one sampled seed (`DEV_SEED`) with the pack's deployed sampler, as one GPU job of the
+    head) over the dev set, one seed (`DEV_SEED`) with the pack's deployment sampler (SAMPLER: greedy decoding, which
+    the generator runs one request at a time and for which the seed is recorded but unused), as one GPU job of the
     project's backend (the owner's rootless Docker, no network, job.py `generate_job`). The predictions are scored on
     the host by the pack's scorer and grouped (`groups.group_keys`); the targets are the weakest groups
-    (`weakness.select_targets`, `min_support` 20, `k` 2). vLLM's batching makes a sampled run not bit-reproducible, so
+    (`weakness.select_targets`, `min_support` 20, `k` 2). A rerun on another GPU or vLLM build may still differ, so
     the report records the job and the hash of its predictions file, and `check` recomputes the report from that
     file. The report holds the group table, the targets, counts, the seed and sampler, and the hashes of its inputs
     and code: no item text and no model output."""
@@ -1515,7 +1520,7 @@ class FindWeaknesses(_JobStage):
         self._base(ctx, hashes=False)
         n = len(self._dev(ctx))
         return Proposal(self.name, f"generate answers to the {n} dev rows with the model under test in {p['image']} "
-                        f"(one seed, {DEV_SEED}, the deployed sampler), score them and name the weakest groups", {},
+                        f"(one seed, {DEV_SEED}, the deployment sampler), score them and name the weakest groups", {},
                         self._estimate())
 
     def run(self, ctx: StageContext, decision: dict) -> dict[str, ArtifactRef]:

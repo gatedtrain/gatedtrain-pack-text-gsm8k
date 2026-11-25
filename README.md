@@ -340,6 +340,11 @@ runs after `preregister`.
       open("/srv/gatedtrain/models/Qwen3-0.6B-start/chat_template.jinja", "wb").write(t.encode("utf-8"))'
   chmod 0644 /srv/gatedtrain/models/Qwen3-0.6B-start/*
   ```
+- **Decoding.** Every round deploys the pack's default greedy decoding (see [Decoding](#decoding)): `use_chain_head`
+  takes no `decoding` param, and the keeper refuses a round whose sampler or seeds differ from the campaign's first
+  round. `find_weaknesses` generates the dev answers with the same sampler and one seed (unused by greedy decoding),
+  one request at a time: about 11 minutes for 500 dev rows at the probe's pace, estimated at 0.2 GPU hours, limit 30
+  minutes.
 - **Smoke on the LoRA path.** `smoke` runs `lora_smoke`, so MM-38 judges the LoRA run; `update_lora` requires a smoke
   PASS of `lora_smoke` (and `gsm8k_train` one of the full-parameter `smoke`).
 - **Replay.** `build_targeted_train_set` gets the empty replay record of `empty_replay`: replay from the regression
@@ -389,11 +394,10 @@ converter's de-duplication key is the sha256 of the rendered input (question and
 choices is a separate row. It reads a source of at most 256 MiB, lists at most 100 refused lines (the total is
 given) and writes its output through a temporary file, with the owner's umask.
 
-Release note for the next release: `generate_vllm.py` changed (the sentinel branch), so the generator hash differs from
-the 0.1.0 and the 0.2.0 generators. Registrations made with another generator hash differ. The public text pack 0.2.0
-(greedy decoding by default) has a different `generate_vllm.py`; this branch is to be rebased onto it. Nothing in the
-pack pins the hash in code (it is computed from the file), the 0.1.0 math prompts are unchanged, and a test records
-their hash.
+Release note for the next release: `generate_vllm.py` changed (the sentinel branch on top of the 0.2.0 generator), so
+the generator hash differs from the 0.1.0 and the 0.2.0 generators. Registrations made with another generator hash
+differ. Nothing in the pack pins the hash in code (it is computed from the file); the math prompts are byte for byte
+those of 0.1.0 and 0.2.0, and a test records their hash. The letter prompt runs under either decoding.
 
 ## What the keeper checks and what is cooperative
 
