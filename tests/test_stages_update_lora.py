@@ -29,7 +29,7 @@ from gatedtrain.errors import Refused
 
 from _pack_fakes import ADAPTER_FILES, SCRIPT, SIX, fake_lora_trainer, play_lora_training
 from gatedtrain_pack_text_gsm8k import job, stages
-from gatedtrain_pack_text_gsm8k.stages import Train, UpdateLora
+from gatedtrain_pack_text_gsm8k.stages import Smoke, Train, UpdateLora
 from test_stages import IMAGE, _Layout, mode
 
 PACKAGE = Path(job.__file__).resolve().parent
@@ -63,9 +63,14 @@ class LoraLayout(_Layout):
                                   chmod=self.chmod)
 
     def ready(self):
+        """The inputs of an update after a smoke PASS of the LoRA smoke profile (the update requires it, P5)."""
         inputs = self.upto_recipe()
-        _, out = self.smoke(inputs)
+        _, out = self.lora_smoke(inputs)
         return {**inputs, "smoke": out["smoke"]}
+
+    def lora_smoke(self, inputs, profile="lora_smoke"):
+        ctx = self.ctx("smoke", inputs, {**self.params, "profile": profile}, gpu=True)
+        return ctx, Smoke().run(ctx, {})
 
     def update(self, inputs, params=None):
         ctx = self.ctx("update_lora", inputs, {**self.params, **(params or {})}, gpu=True)
@@ -458,6 +463,90 @@ class UpdateLoraTests(LoraLayout):
         with self.assertRaises(Refused) as cm:
             self.update(inputs)
         self.assertRule(cm, "TXT-2", "model.safetensors")
+        self.assertEqual(len(self.job_ids()), n)
+
+
+class SmokeProfileTests(LoraLayout):
+    """`gsm8k_smoke` takes the job profile it smoke-trains (P5): the default is the full-parameter smoke, unchanged;
+    `lora_smoke` runs the LoRA path so MM-38 covers it. An update requires the smoke of its own kind."""
+
+    def setUp(self):
+        super().setUp()
+        self.argvs = []
+        real = self.play
+
+        def play(run_spec, host_path):
+            self.argvs.append(list(run_spec.argv))
+            return real(run_spec, host_path)
+        self.rt.handlers[IMAGE] = play
+
+    def test_profiles(self):
+        self.assertEqual(Smoke.params, frozenset({"image", "runtime_dir", "python_dir", "profile"}))
+        self.assertEqual(stages.SMOKE_PROFILES, ("smoke", "lora_smoke"))
+        self.assertEqual({p: stages.smoke_profile_for(p) for p in job.PROFILES},
+                         {"smoke": "smoke", "full": "smoke", "lora_smoke": "lora_smoke", "lora_full": "lora_smoke"})
+
+    def test_smoke_profile_default_unchanged(self):
+        """Without the param the job, the plan and the record are those of the full-parameter smoke: no LoRA flag, no
+        `profile` key, the same record as with `profile: smoke`."""
+        inputs = self.upto_recipe()
+        plan_ctx = self.ctx("smoke", inputs, self.params, gpu=True, planning=True)
+        prop = Smoke().plan(plan_ctx)
+        self.assertTrue(prop.summary.startswith("smoke-train 10 GRPO steps on "), prop.summary)
+        self.assertEqual(prop.estimate, {"gpu_hours": job.PROFILES["smoke"]["gpu_hours_est"]})
+        ctx, out = self.smoke(inputs)
+        rec = self.proj.read_artifact(out["smoke"])
+        self.assertNotIn("profile", rec)
+        self.assertNotIn("--lora-rank", self.argvs[-1])
+        self.assertEqual(self.argvs[-1][self.argvs[-1].index("--profile") + 1], "smoke")
+        _, again = self.lora_smoke(inputs, profile="smoke")
+        self.assertEqual(again["smoke"].sha256, out["smoke"].sha256)
+        self.assertEqual(Smoke().check(ctx, out), [])
+
+    def test_lora_smoke_runs_the_lora_path(self):
+        inputs = self.upto_recipe()
+        prop = Smoke().plan(self.ctx("smoke", inputs, {**self.params, "profile": "lora_smoke"}, gpu=True,
+                                     planning=True))
+        self.assertIn("LoRA", prop.summary)
+        self.assertEqual(prop.estimate, {"gpu_hours": job.PROFILES["lora_smoke"]["gpu_hours_est"]})
+        ctx, out = self.lora_smoke(inputs)
+        rec = self.proj.read_artifact(out["smoke"])
+        self.assertEqual((rec["profile"], rec["verdict"]), ("lora_smoke", "PASS"))
+        self.assertIn("--lora-rank", self.argvs[-1])
+        self.assertEqual(self.argvs[-1][self.argvs[-1].index("--profile") + 1], "smoke")
+        self.assertEqual(Smoke().check(ctx, out), [])
+
+    def test_smoke_profile_refused(self):
+        inputs = self.upto_recipe()
+        for bad in ("full", "lora_full", "lora_medium", 3, None):
+            ctx = self.ctx("smoke", inputs, {**self.params, "profile": bad}, gpu=True, planning=True)
+            with self.subTest(bad), self.assertRaises(Refused) as cm:
+                Smoke().plan(ctx)
+            self.assertRule(cm, "TXT-4", "params.profile")
+        self.assertEqual(self.job_ids(), [])
+
+    def test_update_lora_requires_lora_smoke(self):
+        inputs = self.upto_recipe()
+        _, out = self.smoke(inputs)                     # the full-parameter smoke
+        n = len(self.job_ids())
+        for profile in job.LORA_PROFILES:
+            ctx = self.ctx("update_lora", {**inputs, "smoke": out["smoke"]}, {**self.params, "profile": profile},
+                           gpu=True, planning=True)
+            with self.subTest(profile), self.assertRaises(Refused) as cm:
+                UpdateLora().plan(ctx)
+            self.assertRule(cm, "MM-38", "inputs.smoke", "lora_smoke")
+            with self.assertRaises(Refused) as cm:
+                self.update({**inputs, "smoke": out["smoke"]}, {"profile": profile})
+            self.assertRule(cm, "MM-38", "lora_smoke")
+        self.assertEqual(len(self.job_ids()), n)
+
+    def test_full_parameter_train_requires_full_parameter_smoke(self):
+        inputs = self.upto_recipe()
+        _, out = self.lora_smoke(inputs)
+        n = len(self.job_ids())
+        with self.assertRaises(Refused) as cm:
+            self.train(inputs, out["smoke"])
+        self.assertRule(cm, "MM-38", "inputs.smoke", "smoke")
         self.assertEqual(len(self.job_ids()), n)
 
 

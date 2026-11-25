@@ -19,6 +19,7 @@ where = ["src"]
 gatedtrain_pack_text_gsm8k = [
     "generate_vllm.py",
     "pipeline.yaml",
+    "campaign-round.yaml",
     "train_grpo.py",
     "prompt.txt",
     "eval-requirements.txt",
@@ -43,6 +44,8 @@ gsm8k_split_dev = "gatedtrain_pack_text_gsm8k.stages:SplitDev"
 gsm8k_find_weaknesses = "gatedtrain_pack_text_gsm8k.stages:FindWeaknesses"
 gsm8k_build_targeted_train_set = "gatedtrain_pack_text_gsm8k.stages:BuildTargetedTrainSet"
 gsm8k_update_lora = "gatedtrain_pack_text_gsm8k.stages:UpdateLora"
+gsm8k_use_chain_head = "gatedtrain_pack_text_gsm8k.stages:UseChainHead"
+gsm8k_empty_replay = "gatedtrain_pack_text_gsm8k.stages:EmptyReplay"
 
 [project.entry-points."gatedtrain.adapters"]
 text-gsm8k-grpo = "gatedtrain_pack_text_gsm8k.adapter:PLUGIN"

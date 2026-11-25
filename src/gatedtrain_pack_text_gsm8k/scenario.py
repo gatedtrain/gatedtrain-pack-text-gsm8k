@@ -13,7 +13,9 @@ and its pipeline file.
   venv, never take it out of those trees.
 - `scorers` registers `gsm8k_answer` by reference: `answer.score`, the sha256 of `answer.py` (the file that defines
   it, which imports only the standard library), and `answer.label_ok`.
-- `pipeline` is `pipeline.yaml` beside this file.
+- `pipeline` is `pipeline.yaml` beside this file. `ROUND_PIPELINE`, `campaign-round.yaml` beside it, is the pipeline of
+  a self-rewriting campaign's round project (a driver passes it to `gatedtrain project create --pipeline`; a scenario
+  names one pipeline only).
 """
 
 from __future__ import annotations
@@ -91,3 +93,4 @@ class Scenario:
 
 
 SCENARIO = Scenario(NAME, {}, PACKAGE_DIR / "pipeline.yaml", SCORERS, {GENERATOR: BATCH})
+ROUND_PIPELINE = PACKAGE_DIR / "campaign-round.yaml"

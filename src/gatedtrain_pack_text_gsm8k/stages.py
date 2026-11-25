@@ -6,9 +6,12 @@ job.py `train_job`): smoke applies the MM-38 checks to the files the script writ
 last checkpoint's six deployable files off as the candidate. `gsm8k_split_dev` sets a dev set aside from the released
 training rows and `gsm8k_find_weaknesses` runs the batch generator on it as a GPU job and writes the failure report
 (design 5.8). `gsm8k_update_lora` trains a LoRA adapter on the base as a GPU job and hands off the adapter merged into
-full weights (design 5.7).
+full weights (design 5.7). `gsm8k_use_chain_head` is a campaign round's base: the keeper's chain head, whose bytes it
+finds by name and sha256 in the campaign root (design 5.3); `gsm8k_empty_replay` is the round's replay record, empty in
+milestone 1.
 Pack refusals use the rules `TXT-<n>`: TXT-1 training rows, TXT-2 base model, TXT-3 training output,
-TXT-4 job parameters (as job.py), TXT-5 recipe, TXT-6 dev split and failure report, TXT-7 targeted training set; smoke refusals MM-38.
+TXT-4 job parameters (as job.py), TXT-5 recipe, TXT-6 a campaign round's own inputs (dev split, failure report, the
+chain-head base), TXT-7 targeted training set and replay record; smoke refusals MM-38.
 """
 
 from __future__ import annotations
@@ -98,6 +101,17 @@ MIN_TRAIN_ROWS = 2690                   # the plan's training rows at round MDE 
 # merged full-weights directory, the adapter stays in the job output for audit.
 LORA_ADAPTER_DIR = "adapter"
 LORA_MERGED_DIR = "merged"
+# The smoke profiles (job.py PROFILES that run train_grpo.py's smoke profile): the full-parameter `smoke` (the
+# default) and `lora_smoke`. A training run requires the smoke of its own kind (`smoke_profile_for`).
+SMOKE_PROFILES = tuple(p for p, spec in job_mod.PROFILES.items() if spec.get("script_profile", p) == "smoke")
+# The chain-head base (TXT-6). Bounds on what the stage reads while it looks for the head's bytes: a candidate file is
+# hashed only up to this size (far above any model the pack deploys: Qwen3-0.6B's weights are about 2.4 GB in
+# float32), a record of an earlier round project is read only up to this size (a model reference of six files is about
+# 1 KB), and at most this many records are read in the campaign root (a round project holds a few dozen; a root over
+# the bound is refused, never searched in part).
+MAX_MODEL_FILE_BYTES = 64 << 30
+MAX_RECORD_BYTES = 1 << 20
+MAX_SCANNED_RECORDS = 10_000
 _CHECKPOINT = re.compile(r"checkpoint-([0-9]+)")
 _CHUNK = 1 << 20
 
@@ -207,9 +221,10 @@ def _same(path: Path, sha256: str) -> bool:
         return False
 
 
-def _replace(dst: Path, write) -> str:
+def _replace(dst: Path, write, expect: str | None = None) -> str:
     """`dst` replaced (never through a link) by a mode 0644 file that `write(f, h)` fills while updating the hash
-    `h`: a temporary file in the same directory, synced and renamed. The new content's `sha256:`."""
+    `h`: a temporary file in the same directory, synced and renamed. The new content's `sha256:`. With `expect`, a
+    content of another hash is not renamed into place (the temporary file is removed, `dst` stays as it was)."""
     tmp = dst.with_name(f".{dst.name}.tmp")
     try:
         tmp.unlink()
@@ -221,9 +236,13 @@ def _replace(dst: Path, write) -> str:
         write(f, h)
         f.flush()
         os.fsync(f.fileno())
+    got = "sha256:" + h.hexdigest()
+    if expect is not None and got != expect:
+        tmp.unlink()
+        return got
     os.chmod(tmp, 0o644)
     os.replace(tmp, dst)
-    return "sha256:" + h.hexdigest()
+    return got
 
 
 def _write_bytes(dst: Path, data: bytes) -> None:
@@ -382,8 +401,7 @@ class ChooseTaskAndBase:
         return Proposal(self.name, f"task: GSM8K final numeric answer ({n} training rows); base model: "
                         f"{ARCHITECTURE} from {src}, its {len(DEPLOYABLE)} deployable files copied for the keeper"
                         f"{how}",
-                        {"task": "gsm8k", "sampler": sampler, "eval_seeds": seeds},
-                        {"gpu_hours": 0.0})
+                        _base_choices(sampler, seeds), {"gpu_hours": 0.0})
 
     def run(self, ctx: StageContext, decision: dict) -> dict[str, ArtifactRef]:
         src = self._source(ctx)
@@ -398,31 +416,304 @@ class ChooseTaskAndBase:
             else:
                 sha = _copy(src / n, out / n)
             files.append({"path": str(out / n), "sha256": sha})
-        stage = ctx.stage or self.name
-        deployment = {**_meta(SCHEMA_DEPLOYMENT), "sampler": sampler, "eval_seeds": seeds}
-        base = {**_meta(SCHEMA_MODEL_REF), "generator": GENERATOR, "label": "base", "files": files}
-        return {"deployment": ctx.project.write_artifact(stage, "deployment", deployment, SCHEMA_DEPLOYMENT),
-                "base": ctx.project.write_artifact(stage, "base", base, SCHEMA_MODEL_REF)}
+        return _write_base(ctx, ctx.stage or self.name, files, sampler, seeds)
 
     def check(self, ctx: StageContext, outputs: dict[str, ArtifactRef]) -> list[Problem]:
-        fix = "rerun gsm8k_choose_task_and_base"
-        base = ctx.project.read_artifact(outputs["base"])
-        dep = ctx.project.read_artifact(outputs["deployment"])
         sampler, seeds = self._decoding(ctx)
-        if dep.get("sampler") != sampler or dep.get("eval_seeds") != seeds:
-            return [Problem("TXT-2", "deployment", "the deployment is not the pack's sampler and seeds", fix)]
-        if base.get("generator") != GENERATOR or base.get("label") != "base":
-            return [Problem("TXT-2", "base", f"the base reference is not a {GENERATOR} base model", fix)]
-        try:
-            _model_files(base, "base", "TXT-2", fix)
-        except Refused as exc:
-            return list(exc.problems)
-        bad = _changed_files(base) + [Path(f["path"]).name for f in base["files"] if os.path.exists(f["path"])
-                                      and stat.S_IMODE(os.lstat(f["path"]).st_mode) != 0o644]
-        if bad:
-            return [Problem("TXT-2", "base.files", f"{', '.join(sorted(set(bad)))}: not the listed mode 0644 file",
-                            fix)]
+        return _check_base(ctx, outputs, "TXT-2", "rerun gsm8k_choose_task_and_base", sampler, seeds)
+
+
+def _base_choices(sampler: dict, seeds: list) -> dict:
+    """The decision a base stage proposes: the task and the deployed sampler and seeds."""
+    return {"task": "gsm8k", "sampler": dict(sampler), "eval_seeds": list(seeds)}
+
+
+def _write_base(ctx: StageContext, stage: str, files: list[dict], sampler: dict,
+                seeds: list) -> dict[str, ArtifactRef]:
+    """The `deployment` (`sampler` and `seeds`, one of DECODINGS) and the `base` model reference listing `files`
+    (`{path, sha256}` in DEPLOYABLE order), the two outputs of a base stage."""
+    deployment = {**_meta(SCHEMA_DEPLOYMENT), "sampler": dict(sampler), "eval_seeds": list(seeds)}
+    base = {**_meta(SCHEMA_MODEL_REF), "generator": GENERATOR, "label": "base", "files": files}
+    return {"deployment": ctx.project.write_artifact(stage, "deployment", deployment, SCHEMA_DEPLOYMENT),
+            "base": ctx.project.write_artifact(stage, "base", base, SCHEMA_MODEL_REF)}
+
+
+def _check_base(ctx: StageContext, outputs: dict[str, ArtifactRef], rule: str, fix: str, sampler: dict,
+                seeds: list) -> list[Problem]:
+    """A base stage's outputs: the deployment of `sampler` and `seeds`, and a base reference whose six files are
+    still the listed mode 0644 files."""
+    base = ctx.project.read_artifact(outputs["base"])
+    dep = ctx.project.read_artifact(outputs["deployment"])
+    if dep.get("sampler") != sampler or dep.get("eval_seeds") != seeds:
+        return [Problem(rule, "deployment", "the deployment is not the pack's sampler and seeds", fix)]
+    if base.get("generator") != GENERATOR or base.get("label") != "base":
+        return [Problem(rule, "base", f"the base reference is not a {GENERATOR} base model", fix)]
+    try:
+        _model_files(base, "base", rule, fix)
+    except Refused as exc:
+        return list(exc.problems)
+    bad = _changed_files(base) + [Path(f["path"]).name for f in base["files"] if os.path.exists(f["path"])
+                                  and stat.S_IMODE(os.lstat(f["path"]).st_mode) != 0o644]
+    if bad:
+        return [Problem(rule, "base.files", f"{', '.join(sorted(set(bad)))}: not the listed mode 0644 file", fix)]
+    return []
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# A campaign round's base: the keeper's chain head (design 5.3)
+# ---------------------------------------------------------------------------------------------------------------------
+
+_SHA256 = re.compile(r"sha256:[0-9a-f]{64}")
+_CAMPAIGN_FIX = ("run gsm8k_use_chain_head in a campaign round project: a project directory directly inside the "
+                 "campaign's directory (`gatedtrain campaign create`), opened as a round with `gatedtrain campaign "
+                 "round-open`")
+_BYTES_FIX = ("keep the start model directory named at `gatedtrain campaign create --start-model` and the earlier "
+              "rounds' model outputs unchanged; the base is only ever a file whose sha256 is the keeper's")
+
+
+def _candidate_sha256(path: Path) -> str | None:
+    """`sha256:` of the regular file at `path`, opened without following a link at its last component and read only
+    up to MAX_MODEL_FILE_BYTES; None for anything else (missing, a link, not a regular file, larger, unreadable)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_MODEL_FILE_BYTES:
+                return None
+            h, n = hashlib.sha256(), 0
+            for chunk in iter(lambda: f.read(_CHUNK), b""):
+                n += len(chunk)
+                if n > MAX_MODEL_FILE_BYTES:
+                    return None
+                h.update(chunk)
+    except OSError:
+        return None
+    return "sha256:" + h.hexdigest()
+
+
+def _read_record(path: Path) -> Any:
+    """The JSON of a record file of at most MAX_RECORD_BYTES (a regular file, its link not followed); None for
+    anything else."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_RECORD_BYTES:
+                return None
+            data = f.read(MAX_RECORD_BYTES + 1)
+        return json.loads(data.decode("utf-8")) if len(data) <= MAX_RECORD_BYTES else None
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+
+
+def _plain_dir(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(os.lstat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _entries(path: Path) -> list[os.DirEntry]:
+    try:
+        with os.scandir(path) as it:
+            return sorted(it, key=lambda e: e.name)
+    except OSError:
         return []
+
+
+class UseChainHead:
+    """A campaign round's base model (design 5.3): the keeper's chain head, never a path from a param. The stage asks
+    the keeper for the files this round's baseline must list (`ctx.trust.chain_head()`, gatedtrain's
+    `KeeperTrust.chain_head`: `[{name, sha256}]`, round 1 the start files declared at `campaign create`, later the
+    last accepted round's candidate) and finds their bytes by name and sha256 in two places of the campaign's
+    directory, the parent of the round project's directory: (1) the start model directory noted at `campaign create`
+    (`CampaignTrust.start_model_dir`, a hint) and (2) the model references of the other round projects in the
+    campaign's directory (their listed files). Every candidate is hashed (links not followed, at most
+    MAX_MODEL_FILE_BYTES) and used only when its sha256 is the keeper's; a file without such a candidate refuses the
+    stage (no fallback, no partial base). The six files are then copied (mode 0644) into the backend output
+    directory `base-model` and listed in the `base` model reference, as `gsm8k_choose_task_and_base` does; the keeper
+    checks the baseline's file hashes against its chain head again at `evaluate_sealed`, so another directory cannot
+    become the base. The head must be exactly the six deployable files (the start model directory too: the
+    `base-model` directory `gsm8k_choose_task_and_base` writes is one). The deployment is the pack's default decoding
+    (SAMPLER and EVAL_SEEDS: greedy), the same in every round, which the keeper pins at the campaign's first round
+    (AN-8); there is no `decoding` param. TXT-6."""
+
+    name = "gsm8k_use_chain_head"
+    version = "0.1"
+    inputs: dict[str, str] = {}
+    outputs = {"deployment": SCHEMA_DEPLOYMENT, "base": SCHEMA_MODEL_REF}
+    needs: frozenset[str] = frozenset()
+    params: frozenset[str] = frozenset()
+    trains = False
+
+    @staticmethod
+    def _campaign(ctx: StageContext) -> tuple[Path, Any]:
+        """(the round project's directory, the `CampaignTrust` of its parent: the campaign's directory)."""
+        if ctx.params:
+            raise _refuse("TXT-6", "params", "gsm8k_use_chain_head takes no params (got "
+                          f"{', '.join(sorted(ctx.params))}): the base is the keeper's chain head",
+                          "remove the params from the pipeline")
+        own = Path(os.path.abspath(ctx.project.root))
+        if not _plain_dir(own):
+            raise _refuse("TXT-6", "campaign", "the round project's directory is a link or not a directory",
+                          _CAMPAIGN_FIX)
+        try:
+            from gatedtrain.ainative.campaign_client import CampaignTrust
+        except ImportError:
+            raise _refuse("TXT-6", "campaign", "this gatedtrain has no campaigns", "install a gatedtrain release with "
+                          "campaigns") from None
+        try:
+            return own, CampaignTrust(own.parent)
+        except Refused as exc:
+            raise _refuse("TXT-6", "campaign", "the project is not inside a campaign's directory: its parent holds no "
+                          f"valid campaign binding ({exc.problems[0].message})", _CAMPAIGN_FIX) from None
+
+    @staticmethod
+    def _head(ctx: StageContext) -> dict[str, str]:
+        """The keeper's chain head as `{name: sha256}`, refused unless it is exactly the six deployable files."""
+        get = getattr(ctx.trust, "chain_head", None)
+        if not callable(get):
+            raise _refuse("TXT-6", "chain_head", "the project's trust backend gives no chain head: the base of a "
+                          "campaign round comes from the keeper", "create the round project with the campaign's keeper "
+                          "(`gatedtrain project create --keeper`) directly inside the campaign's directory and open it "
+                          "as a round with `gatedtrain campaign round-open`")
+        try:
+            head = get()
+        except Refused as exc:
+            raise Refused([Problem("TXT-6", "chain_head", "the keeper gives no chain head for this project (the "
+                                   "keeper's refusal follows)", _CAMPAIGN_FIX), *exc.problems]) from None
+        ok = (isinstance(head, list) and all(isinstance(f, dict) and set(f) == {"name", "sha256"}
+                                             and isinstance(f["name"], str) and isinstance(f["sha256"], str)
+                                             and _SHA256.fullmatch(f["sha256"]) for f in head))
+        names = [f["name"] for f in head] if ok else []
+        if not ok or sorted(names) != sorted(DEPLOYABLE):
+            raise _refuse("TXT-6", "chain_head", "the keeper's chain head is not the six deployable files "
+                          f"({', '.join(DEPLOYABLE)}), each once with a sha256",
+                          "create the campaign with `--start-model` naming a directory that holds exactly these six "
+                          "files (the base-model directory gsm8k_choose_task_and_base writes is one)")
+        return {f["name"]: f["sha256"] for f in head}
+
+    @staticmethod
+    def _recorded(croot: Path, own: Path) -> list[tuple[Path, str, str]]:
+        """`(path, listed sha256, project directory name)` of every file the model references of the other round
+        projects in the campaign's directory list (directories and records not followed through links; records of
+        at most MAX_RECORD_BYTES). Refused when the directory holds more than MAX_SCANNED_RECORDS records."""
+        out, n = [], 0
+        for proj in _entries(croot):
+            if proj.name == own.name or not proj.is_dir(follow_symlinks=False):
+                continue
+            root = Path(proj.path)
+            try:
+                if not stat.S_ISREG(os.lstat(root / "project.yaml").st_mode) or not _plain_dir(root / "stages"):
+                    continue
+            except OSError:
+                continue
+            for st in _entries(root / "stages"):
+                if not st.is_dir(follow_symlinks=False):
+                    continue
+                for rec in _entries(Path(st.path)):
+                    if not rec.name.endswith(".json"):
+                        continue
+                    n += 1
+                    if n > MAX_SCANNED_RECORDS:
+                        raise _refuse("TXT-6", "campaign", f"the campaign's directory holds more than "
+                                      f"{MAX_SCANNED_RECORDS} stage records; the search for the chain head's bytes is "
+                                      "bounded", "keep only the campaign's files and its round projects in the "
+                                      "campaign's directory")
+                    doc = _read_record(Path(rec.path))
+                    if not (isinstance(doc, dict) and doc.get("schema") == SCHEMA_MODEL_REF
+                            and isinstance(doc.get("files"), list)):
+                        continue
+                    out += [(Path(f["path"]), f["sha256"], proj.name) for f in doc["files"]
+                            if isinstance(f, dict) and isinstance(f.get("path"), str) and os.path.isabs(f["path"])
+                            and isinstance(f.get("sha256"), str)]
+        return out
+
+    def _resolve(self, ctx: StageContext) -> tuple[dict[str, str], dict[str, Path], list[str]]:
+        """(the head `{name: sha256}`, the file holding each name's bytes, the sources used). Refused (TXT-6) unless
+        every file of the head has a candidate whose sha256 is the keeper's."""
+        own, campaign = self._campaign(ctx)
+        head = self._head(ctx)
+        try:
+            start = campaign.start_model_dir()
+        except Refused as exc:
+            raise _refuse("TXT-6", "campaign", f"the campaign's start model hint is unreadable "
+                          f"({exc.problems[0].message})", exc.problems[0].fix) from None
+        found: dict[str, Path] = {}
+        sources: dict[str, str] = {}
+        notes = []
+        if start is None:
+            notes.append("no start model directory is noted in the campaign's setup record")
+        elif not _plain_dir(start):
+            notes.append("the noted start model directory is a link or not a directory (not followed)")
+        else:
+            for name, sha in head.items():
+                if _candidate_sha256(start / name) == sha:
+                    found[name], sources[name] = start / name, "the start model directory"
+        scanned = 0
+        if len(found) < len(head):
+            recorded = self._recorded(own.parent, own)
+            scanned = len({p for _, _, p in recorded})
+            for path, listed, proj in recorded:
+                name = path.name
+                if name in head and name not in found and listed == head[name] and _plain_dir(path.parent) \
+                        and _candidate_sha256(path) == head[name]:
+                    found[name], sources[name] = path, f"round project {proj}"
+        missing = [n for n in DEPLOYABLE if n not in found]
+        if missing:
+            where = "; ".join(notes + [f"model references of {scanned} other round project(s) read"])
+            raise _refuse("TXT-6", "chain_head", f"no file holds the bytes of the keeper's chain head for "
+                          f"{', '.join(missing)} ({where}); every candidate is hashed and only a file with the "
+                          "keeper's sha256 is used", _BYTES_FIX)
+        return head, found, sorted(set(sources.values()))
+
+    def plan(self, ctx: StageContext) -> Proposal:
+        head, _, sources = self._resolve(ctx)
+        return Proposal(self.name, f"task: GSM8K final numeric answer; base model: the campaign's chain head "
+                        f"({len(head)} files whose sha256 the keeper gives), their bytes found in "
+                        f"{' and '.join(sources)}, copied for the keeper", _base_choices(SAMPLER, EVAL_SEEDS), {"gpu_hours": 0.0})
+
+    def run(self, ctx: StageContext, decision: dict) -> dict[str, ArtifactRef]:
+        head, found, _ = self._resolve(ctx)
+        out = _backend(ctx, self.name).new_output_dir(BASE_DIR)
+        files = []
+        for n in DEPLOYABLE:
+            _copy_checked(found[n], out / n, head[n])
+            files.append({"path": str(out / n), "sha256": head[n]})
+        return _write_base(ctx, ctx.stage or self.name, files, SAMPLER, EVAL_SEEDS)
+
+    def check(self, ctx: StageContext, outputs: dict[str, ArtifactRef]) -> list[Problem]:
+        return _check_base(ctx, outputs, "TXT-6", "rerun gsm8k_use_chain_head", SAMPLER, EVAL_SEEDS)
+
+
+def _copy_checked(src: Path, dst: Path, sha256: str) -> None:
+    """`dst` a mode 0644 copy of `src` whose content has `sha256` (left as it is when already so); the source is opened
+    without following a link and the copy is renamed into place only when its hash is `sha256`. TXT-6 otherwise."""
+    if _same(dst, sha256):
+        return
+    fix = "leave the chain head's files unchanged and run the stage again"
+    try:
+        fd = os.open(src, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise _refuse("TXT-6", "chain_head", f"{src.name} cannot be opened ({type(exc).__name__})", fix) from None
+    with os.fdopen(fd, "rb") as fi:
+        if not stat.S_ISREG(os.fstat(fi.fileno()).st_mode):
+            raise _refuse("TXT-6", "chain_head", f"{src.name} is not a regular file", fix)
+
+        def write(f, h):
+            for chunk in iter(lambda: fi.read(_CHUNK), b""):
+                f.write(chunk)
+                h.update(chunk)
+        got = _replace(dst, write, expect=sha256)
+    if got != sha256:
+        raise _refuse("TXT-6", "chain_head", f"{src.name} changed while it was copied: its bytes are no longer the "
+                      "keeper's chain head", fix)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -529,6 +820,13 @@ class WriteRecipe:
 # The training jobs
 # ---------------------------------------------------------------------------------------------------------------------
 
+def smoke_profile_for(profile: str) -> str:
+    """The smoke profile a run of the job profile `profile` requires: the one of SMOKE_PROFILES with the same LoRA
+    settings (none for the full-parameter profiles)."""
+    lora = job_mod.PROFILES[profile].get("lora")
+    return next(p for p in SMOKE_PROFILES if job_mod.PROFILES[p].get("lora") == lora)
+
+
 class _JobStage:
     """What smoke and train share: the job parameters, the checked inputs, and one run of `train_job`."""
 
@@ -607,10 +905,18 @@ class _JobStage:
     def _estimate(self, profile: str | None = None) -> dict:
         return {"gpu_hours": job_mod.PROFILES[profile or self.PROFILE]["gpu_hours_est"]}
 
-    def _smoke_passed(self, ctx: StageContext) -> None:
+    def _smoke_passed(self, ctx: StageContext, profile: str | None = None) -> None:
+        """The smoke input is a PASS of these inputs, run with the smoke profile of this run's kind (`profile`,
+        default the stage's PROFILE; `smoke_profile_for`): a full-parameter run needs the full-parameter smoke, a
+        LoRA run the LoRA smoke. A smoke record without `profile` is the full-parameter smoke."""
         s = _read(ctx, "smoke", "MM-38")
         if s.get("verdict") != "PASS":
             raise _refuse("MM-38", "inputs.smoke", "the smoke run did not pass", "rerun gsm8k_smoke")
+        profile = profile or self.PROFILE
+        want, got = smoke_profile_for(profile), s.get("profile", Smoke.PROFILE)
+        if got != want:
+            raise _refuse("MM-38", "inputs.smoke", f"the smoke run used profile {got!r}; a {profile} run needs a "
+                          f"{want} smoke", f"run gsm8k_smoke with profile {want} on these inputs")
         for key in ("base", "train_set", "recipe"):
             if s.get(f"{key}_sha256") != ctx.inputs[key].sha256:
                 raise _refuse("MM-38", "inputs.smoke", f"the smoke run passed with another {key} than this "
@@ -713,25 +1019,41 @@ def smoke_reasons(m: dict, memory_limit_gb: float = MEMORY_LIMIT_GB) -> list[str
 class Smoke(_JobStage):
     """The recipe's smoke profile (`PROFILE_STEPS`) as a GPU job, then MM-38: refused when every reward is 0, when fewer
     than 2 distinct completions appear across `MIN_SAMPLES` samples, or when the peak GPU memory is over the bound
-    (`memory_limit_gb`, by default gatedtrain's)."""
+    (`memory_limit_gb`, by default gatedtrain's).
+
+    The param `profile` is one of SMOKE_PROFILES: `smoke` (the default, the full-parameter smoke `gsm8k_train`
+    requires) or `lora_smoke` (the same steps with the LoRA flags, which `gsm8k_update_lora` requires, so MM-38 covers
+    the LoRA path). The record of a `lora_smoke` run names its `profile`; the default record is unchanged and names
+    none."""
 
     name = "gsm8k_smoke"
     inputs = {"base": SCHEMA_MODEL_REF, "train_set": SCHEMA_TRAIN_SET, "recipe": SCHEMA_RECIPE}
     outputs = {"smoke": SCHEMA_SMOKE}
+    params = _JobStage.params | {"profile"}
     trains = False
     PROFILE = "smoke"
     RULE = "MM-38"
 
+    def _profile(self, ctx: StageContext) -> str:
+        profile = ctx.params.get("profile", self.PROFILE)
+        if not (isinstance(profile, str) and profile in SMOKE_PROFILES):
+            raise _refuse("TXT-4", "params.profile", f"profile {profile!r} is not a smoke profile",
+                          f"leave profile out (default {self.PROFILE}) or set it to one of {', '.join(SMOKE_PROFILES)}")
+        return profile
+
     def plan(self, ctx: StageContext) -> Proposal:
+        profile = self._profile(ctx)
         p = self._params(ctx)
         self._base(ctx, hashes=False)
         recipe, ts = self._recipe(ctx)
-        return Proposal(self.name, f"smoke-train {recipe['profile_steps']['smoke']} GRPO steps on {ts['n']} rows in "
-                        f"{p['image']}; refuse all-zero rewards, one repeated completion or peak GPU memory over "
-                        f"{p['memory_limit_gb']:g} GB", {}, self._estimate())
+        kind = "" if profile == self.PROFILE else "LoRA "
+        return Proposal(self.name, f"{kind}smoke-train {recipe['profile_steps']['smoke']} GRPO steps on {ts['n']} rows "
+                        f"in {p['image']}; refuse all-zero rewards, one repeated completion or peak GPU memory over "
+                        f"{p['memory_limit_gb']:g} GB", {}, self._estimate(profile))
 
     def run(self, ctx: StageContext, decision: dict) -> dict[str, ArtifactRef]:
-        backend, job_id = self._run_job(ctx)
+        profile = self._profile(ctx)
+        backend, job_id = self._run_job(ctx, profile)
         arts = backend.artifacts(job_id)
         listed = {f["path"]: f for f in arts["files"]}
         top = Path(arts["output_dir"])
@@ -754,6 +1076,8 @@ class Smoke(_JobStage):
                "owner_memory_limit_gb": self._params(ctx)["owner_memory_limit_gb"],
                "base_sha256": ctx.inputs["base"].sha256, "train_set_sha256": ctx.inputs["train_set"].sha256,
                "recipe_sha256": ctx.inputs["recipe"].sha256}
+        if profile != self.PROFILE:
+            out["profile"] = profile
         return {"smoke": ctx.project.write_artifact(ctx.stage or self.name, "smoke", out, SCHEMA_SMOKE)}
 
     def check(self, ctx: StageContext, outputs: dict[str, ArtifactRef]) -> list[Problem]:
@@ -767,6 +1091,9 @@ class Smoke(_JobStage):
             again = ["incomplete record"]
         if s.get("verdict") != "PASS" or s.get("reasons") != [] or again:
             return [Problem("MM-38", "smoke.verdict", "the smoke record is not a PASS its measurements support",
+                            "rerun smoke")]
+        if s.get("profile", self.PROFILE) not in SMOKE_PROFILES or s.get("profile") == self.PROFILE:
+            return [Problem("MM-38", "smoke.profile", "the smoke record names no smoke profile of the pack",
                             "rerun smoke")]
         return []
 
@@ -882,8 +1209,8 @@ class UpdateLora(_JobStage):
                 "base_files_sha256": model_files_sha256(base["files"])}
 
     def plan(self, ctx: StageContext) -> Proposal:
-        self._smoke_passed(ctx)
         profile = self._profile(ctx)
+        self._smoke_passed(ctx, profile)
         p = self._params(ctx)
         self._base(ctx, hashes=False)
         recipe, ts = self._recipe(ctx)
@@ -894,8 +1221,8 @@ class UpdateLora(_JobStage):
                         "merged into the base's full weights", {}, self._estimate(profile))
 
     def run(self, ctx: StageContext, decision: dict) -> dict[str, ArtifactRef]:
-        self._smoke_passed(ctx)
         profile = self._profile(ctx)
+        self._smoke_passed(ctx, profile)
         backend, job_id = self._run_job(ctx, profile)
         paths = {f["path"] for f in backend.artifacts(job_id)["files"]}
         cut = [f"{LORA_MERGED_DIR}/{n}" for n in DEPLOYABLE]
@@ -1335,4 +1662,35 @@ class BuildTargetedTrainSet:
         if ctx.project.read_artifact(outputs["train_set"]) != want:
             return [Problem("TXT-7", "train_set", "the training set is not the mix of this stage's inputs and "
                             "parameters", "rerun gsm8k_build_targeted_train_set")]
+        return []
+
+
+class EmptyReplay:
+    """The round's replay record with no rows (design 5.6, 5.8 step 6), for `gsm8k_build_targeted_train_set`, whose
+    `replay` input is always wired. Milestone 1 does not wire replay: the keeper gives only counts of a regression
+    set's released rows, not the rows, so the round pipeline feeds this empty record. A replay stage with the same
+    output schema takes its place in the pipeline when replay is wired."""
+
+    name = "gsm8k_empty_replay"
+    version = "0.1"
+    inputs: dict[str, str] = {}
+    outputs = {"replay": SCHEMA_REPLAY}
+    needs: frozenset[str] = frozenset()
+    params: frozenset[str] = frozenset()
+    trains = False
+
+    @staticmethod
+    def _record() -> dict:
+        return {**_meta(SCHEMA_REPLAY), "n": 0, "rows": []}
+
+    def plan(self, ctx: StageContext) -> Proposal:
+        return Proposal(self.name, "no replay rows: replay from the regression sets is not wired in milestone 1", {},
+                        {"gpu_hours": 0.0})
+
+    def run(self, ctx: StageContext, decision: dict) -> dict[str, ArtifactRef]:
+        return {"replay": ctx.project.write_artifact(ctx.stage or self.name, "replay", self._record(), SCHEMA_REPLAY)}
+
+    def check(self, ctx: StageContext, outputs: dict[str, ArtifactRef]) -> list[Problem]:
+        if ctx.project.read_artifact(outputs["replay"]) != self._record():
+            return [Problem("TXT-7", "replay", "the replay record is not the empty record", "rerun gsm8k_empty_replay")]
         return []

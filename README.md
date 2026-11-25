@@ -133,8 +133,8 @@ What the pack registers with gatedtrain:
 
 | Entry point group | Name | Object |
 |---|---|---|
-| `gatedtrain.scenarios` | `text-gsm8k` | `scenario.py` `SCENARIO`: the batch generator `text_gsm8k_vllm`, the scorer `gsm8k_answer`, `pipeline.yaml` |
-| `gatedtrain.stages` | `gsm8k_profile_data`, `gsm8k_choose_task_and_base`, `gsm8k_build_train_set`, `gsm8k_write_recipe`, `gsm8k_smoke`, `gsm8k_train`; for self-rewriting campaigns `gsm8k_split_dev` (a dev set for error analysis, kept out of training) and `gsm8k_find_weaknesses` (the dev-set failure report, one GPU job) and `gsm8k_build_targeted_train_set` (the round's training mix: target-group rows up to a capped share (default 40 %, at most 50 %, replay rows in a target group included), the rest, replay rows up to 10 %, no repeated row) and `gsm8k_update_lora` (the LoRA update: the recipe's GRPO run with a LoRA adapter, profile `lora_full` or `lora_smoke`; the job merges the adapter into the base weights and the candidate is the merged full-weights directory, the adapter stays in the job output; not yet run on a GPU) | `stages.py` |
+| `gatedtrain.scenarios` | `text-gsm8k` | `scenario.py` `SCENARIO`: the batch generator `text_gsm8k_vllm`, the scorer `gsm8k_answer`, `pipeline.yaml`; `ROUND_PIPELINE` names `campaign-round.yaml` |
+| `gatedtrain.stages` | `gsm8k_profile_data`, `gsm8k_choose_task_and_base`, `gsm8k_build_train_set`, `gsm8k_write_recipe`, `gsm8k_smoke`, `gsm8k_train`; for self-rewriting campaigns `gsm8k_split_dev` (a dev set for error analysis, kept out of training) and `gsm8k_find_weaknesses` (the dev-set failure report, one GPU job) and `gsm8k_build_targeted_train_set` (the round's training mix: target-group rows up to a capped share (default 40 %, at most 50 %, replay rows in a target group included), the rest, replay rows up to 10 %, no repeated row) and `gsm8k_update_lora` (the LoRA update: the recipe's GRPO run with a LoRA adapter, profile `lora_full` or `lora_smoke`; the job merges the adapter into the base weights and the candidate is the merged full-weights directory, the adapter stays in the job output; not yet run on a GPU) and `gsm8k_use_chain_head` (a campaign round's base: the keeper's chain head, see [Campaign rounds](#campaign-rounds)) and `gsm8k_empty_replay` (the round's empty replay record); `gsm8k_smoke` takes `profile` `smoke` (default) or `lora_smoke` | `stages.py` |
 | `gatedtrain.adapters` | `text-gsm8k-grpo` | `adapter.py` `PLUGIN`: the training job's trainer row and the evaluator row |
 | console script | `gatedtrain-pack-text-gsm8k-data` | `data.py`: GSM8K rows to the intake format |
 
@@ -300,6 +300,37 @@ keeper, confirming the metric and checking the signed records with `verify` are 
 [AI-native projects](https://github.com/gatedtrain/gatedtrain/blob/main/docs/ai-native.md) guide. `smoke` and `train`
 need the GPU and count against the project's GPU-hour budget; `evaluate_sealed` runs on the GPU too, in the keeper's
 container.
+
+## Campaign rounds
+
+`campaign-round.yaml` is the pipeline of one round project of a gatedtrain self-rewriting campaign. It is not yet run on
+a GPU. A round project is made directly inside the campaign's directory, with the campaign's keeper, and opened as a
+round with `gatedtrain campaign round-open`; put the round number in its goal (two round projects made in the same
+second with the same goal, data and pipeline would get the same id). Copy the file, set `image`, `runtime_dir` and
+`python_dir` of `find_weaknesses`, `smoke` and `update_lora` (the values of the [pipeline params](#the-pipeline-params))
+and pass the copy to `gatedtrain project create --pipeline <copy> --keeper <socket>`.
+
+The stages, in order: `intake_seal`, `split_dev`, `use_chain_head`, `preregister`, `find_weaknesses`, `empty_replay`,
+`build_targeted_train_set`, `write_recipe`, `smoke` (profile `lora_smoke`), `update_lora` (profile `lora_full`),
+`evaluate_sealed`, `gate`, `report`. `find_weaknesses` needs the GPU, so gatedtrain counts it as a training stage and it
+runs after `preregister`.
+
+- **The base is the keeper's chain head.** `use_chain_head` takes no param: it asks the keeper for the files the
+  round's baseline must list (round 1: the files declared at `campaign create --start-model DIR`; later: the last
+  accepted round's candidate) and finds their bytes by name and sha256 in the start model directory noted at create
+  and in the model references of the other round projects in the campaign's directory. Every candidate is hashed (links
+  not followed); a file whose bytes are not found with the keeper's hash refuses the stage, and the keeper checks the
+  hashes again at `evaluate_sealed`. The start model directory must hold exactly the six deployable files: the
+  `base-model` directory `gsm8k_choose_task_and_base` writes is one; the hub download is not (it holds other files and no
+  `chat_template.jinja`). Keep it and the earlier rounds' job outputs unchanged while the campaign runs.
+- **Smoke on the LoRA path.** `smoke` runs `lora_smoke`, so MM-38 judges the LoRA run; `update_lora` requires a smoke
+  PASS of `lora_smoke` (and `gsm8k_train` one of the full-parameter `smoke`).
+- **Replay.** `build_targeted_train_set` gets the empty replay record of `empty_replay`: replay from the regression
+  sets is not wired in milestone 1 (the keeper gives counts of a regression set's released rows, not the rows).
+- **Report.** The `report` stage of a round project gets the keeper's signed round result instead of a project report;
+  when the round's test passed, the keeper runs the campaign's regression check itself before it signs the result.
+
+Rules: TXT-6 (the campaign round's dev split, failure report and chain-head base), TXT-7 (training mix and replay).
 
 ## What the keeper checks and what is cooperative
 

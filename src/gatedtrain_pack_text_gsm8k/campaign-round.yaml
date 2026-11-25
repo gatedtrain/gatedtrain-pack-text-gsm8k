@@ -1,0 +1,58 @@
+# The GSM8K text pack's pipeline for one round of a self-rewriting campaign (gatedtrain campaigns; design 5.3, 5.7,
+# 5.8): a round project made directly inside the campaign's directory, run with the campaign's keeper and opened as a
+# round with `gatedtrain campaign round-open`. Put the round number in the project's goal (two round projects made in
+# the same second with the same goal would get the same id). Copy this file, set the params below, and pass the copy
+# to `gatedtrain project create --pipeline <copy> --keeper <socket>`.
+#
+# The base is the keeper's chain head (use_chain_head): no param names a base directory. Round 1 starts from the
+# files declared at `campaign create --start-model DIR` (a directory holding exactly the six deployable files);
+# later rounds from the last accepted round's candidate. The stage finds the bytes by sha256 in the campaign's
+# directory and the keeper checks them again at evaluate_sealed.
+#
+# Order: find_weaknesses needs the GPU, so gatedtrain counts it as a training stage and it runs after preregister.
+# smoke runs the LoRA smoke profile (MM-38 on the LoRA path, which update_lora requires); update_lora runs lora_full.
+# replay: milestone 1 feeds build_targeted_train_set the empty replay record (empty_replay); replay from the
+# regression sets' released rows is not wired yet.
+# The report stage of an enrolled round project gets the keeper's signed round result; the keeper runs the round's
+# regression check itself when the round's test passed, so no extra stage is needed.
+#
+# These params are null here; a stage refuses to run until they are set (the values of pipeline.yaml's smoke/train):
+#
+#   find_weaknesses, smoke, update_lora .image        the recipe's CUDA devel image pinned by digest, held by the
+#                                                     owner's rootless Docker daemon
+#   find_weaknesses, smoke, update_lora .runtime_dir  the runtime directory holding the owner-built `.venv`
+#   find_weaknesses, smoke, update_lora .python_dir   the directory of uv-managed interpreters the venv was made from
+name: text-gsm8k-campaign-round
+stages:
+  - {name: intake_seal, stage: intake_seal}
+  - {name: split_dev, stage: gsm8k_split_dev,
+     inputs: {train_part: intake_seal.train_part}}
+  - {name: use_chain_head, stage: gsm8k_use_chain_head}
+  - {name: preregister, stage: preregister,
+     inputs: {sealed_summary: intake_seal.sealed_summary, deployment: use_chain_head.deployment,
+              base_model: use_chain_head.base}}
+  - {name: find_weaknesses, stage: gsm8k_find_weaknesses,
+     params: {image: null, runtime_dir: null, python_dir: null},
+     inputs: {base: use_chain_head.base, dev_set: split_dev.dev_set}}
+  - {name: empty_replay, stage: gsm8k_empty_replay}
+  - {name: build_targeted_train_set, stage: gsm8k_build_targeted_train_set,
+     inputs: {train_rest: split_dev.train_rest, failure_report: find_weaknesses.failure_report,
+              replay: empty_replay.replay}}
+  - {name: write_recipe, stage: gsm8k_write_recipe,
+     inputs: {train_set: build_targeted_train_set.train_set}}
+  - {name: smoke, stage: gsm8k_smoke,
+     params: {image: null, runtime_dir: null, python_dir: null, profile: lora_smoke},
+     inputs: {base: use_chain_head.base, train_set: build_targeted_train_set.train_set,
+              recipe: write_recipe.recipe}}
+  - {name: update_lora, stage: gsm8k_update_lora,
+     params: {image: null, runtime_dir: null, python_dir: null, profile: lora_full},
+     inputs: {base: use_chain_head.base, train_set: build_targeted_train_set.train_set,
+              recipe: write_recipe.recipe, smoke: smoke.smoke}}
+  - {name: evaluate_sealed, stage: evaluate_sealed,
+     inputs: {registration: preregister.registration, baseline_model: use_chain_head.base,
+              candidate_model: update_lora.model}}
+  - {name: gate, stage: gate,
+     inputs: {registration: preregister.registration, baseline_records: evaluate_sealed.baseline_records,
+              candidate_records: evaluate_sealed.candidate_records}}
+  - {name: report, stage: report,
+     inputs: {registration: preregister.registration, power: intake_seal.power, gate_result: gate.gate_result}}

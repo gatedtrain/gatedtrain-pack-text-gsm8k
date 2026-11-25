@@ -185,8 +185,9 @@ class StageShapeTests(unittest.TestCase):
         self.assertEqual(WriteRecipe.params, frozenset({"profile_steps"}))
         for cls in (Smoke, Train):
             self.assertEqual(cls.needs, frozenset({"gpu"}))
-            self.assertEqual(cls.params, frozenset({"image", "runtime_dir", "python_dir", "cuda_arch"}
-                                                   | ({"memory_limit_gb"} if cls is Smoke else set())))
+        self.assertEqual(Train.params, frozenset({"image", "runtime_dir", "python_dir", "cuda_arch"}))
+        self.assertEqual(Smoke.params, frozenset({"image", "runtime_dir", "python_dir", "cuda_arch", "memory_limit_gb",
+                                                  "profile"}))   # P5
         self.assertIs(Train.trains, True)
         self.assertIs(Smoke.trains, False)
         self.assertEqual(Train.outputs, {"model": SCHEMA_MODEL_REF})
