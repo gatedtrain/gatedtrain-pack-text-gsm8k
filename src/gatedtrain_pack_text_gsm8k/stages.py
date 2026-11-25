@@ -108,10 +108,13 @@ SMOKE_PROFILES = tuple(p for p, spec in job_mod.PROFILES.items() if spec.get("sc
 # hashed only up to this size (far above any model the pack deploys: Qwen3-0.6B's weights are about 2.4 GB in
 # float32), a record of an earlier round project is read only up to this size (a model reference of six files is about
 # 1 KB), and at most this many records are read in the campaign root (a round project holds a few dozen; a root over
-# the bound is refused, never searched in part).
+# the bound is refused, never searched in part); a directory listing is read only up to MAX_DIR_ENTRIES entries (the
+# campaign's directory holds its few files and one directory per round, at most the campaign's round cap; over the
+# bound is refused).
 MAX_MODEL_FILE_BYTES = 64 << 30
 MAX_RECORD_BYTES = 1 << 20
 MAX_SCANNED_RECORDS = 10_000
+MAX_DIR_ENTRIES = 10_000
 _CHECKPOINT = re.compile(r"checkpoint-([0-9]+)")
 _CHUNK = 1 << 20
 
@@ -469,14 +472,22 @@ _CAMPAIGN_FIX = ("run gsm8k_use_chain_head in a campaign round project: a projec
                  "round-open`")
 _BYTES_FIX = ("keep the start model directory named at `gatedtrain campaign create --start-model` and the earlier "
               "rounds' model outputs unchanged; the base is only ever a file whose sha256 is the keeper's")
+_COPY_FIX = "leave the chain head's files unchanged and run the stage again"
 
 
-def _candidate_sha256(path: Path) -> str | None:
-    """`sha256:` of the regular file at `path`, opened without following a link at its last component and read only
-    up to MAX_MODEL_FILE_BYTES; None for anything else (missing, a link, not a regular file, larger, unreadable)."""
+def _plain_path(value: Any) -> bool:
+    """An absolute path string without a control character (NUL, line breaks and the rest below U+0020, and DEL),
+    the rule gatedtrain's `CampaignTrust.start_model_dir` applies to the start model hint."""
+    return isinstance(value, str) and os.path.isabs(value) and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+
+
+def _candidate(path: Path) -> tuple[str, int, tuple[int, int]] | None:
+    """(`sha256:`, size, (device, inode)) of the regular file at `path`, opened without following a link at its last
+    component and read only up to MAX_MODEL_FILE_BYTES; None for anything else (missing, a link, not a regular file,
+    larger, unreadable, or a path the OS refuses, such as one holding NUL)."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    except OSError:
+    except (OSError, ValueError):
         return None
     try:
         with os.fdopen(fd, "rb") as f:
@@ -491,7 +502,16 @@ def _candidate_sha256(path: Path) -> str | None:
                 h.update(chunk)
     except OSError:
         return None
-    return "sha256:" + h.hexdigest()
+    return "sha256:" + h.hexdigest(), n, (st.st_dev, st.st_ino)
+
+
+def _file_id(path: Path) -> tuple[int, int] | None:
+    """(device, inode) of the path itself (a link is not followed); None when it cannot be read."""
+    try:
+        st = os.lstat(path)
+    except (OSError, ValueError):
+        return None
+    return st.st_dev, st.st_ino
 
 
 def _read_record(path: Path) -> Any:
@@ -499,7 +519,7 @@ def _read_record(path: Path) -> Any:
     anything else."""
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    except OSError:
+    except (OSError, ValueError):
         return None
     try:
         with os.fdopen(fd, "rb") as f:
@@ -515,16 +535,35 @@ def _read_record(path: Path) -> Any:
 def _plain_dir(path: Path) -> bool:
     try:
         return stat.S_ISDIR(os.lstat(path).st_mode)
-    except OSError:
+    except (OSError, ValueError):
         return False
 
 
 def _entries(path: Path) -> list[os.DirEntry]:
+    """The entries of the directory `path`, by name; at most MAX_DIR_ENTRIES are read (more is refused, TXT-6), so a
+    directory with a huge listing is never read or sorted whole. [] when it cannot be listed."""
+    out = []
     try:
         with os.scandir(path) as it:
-            return sorted(it, key=lambda e: e.name)
-    except OSError:
+            for e in it:
+                out.append(e)
+                if len(out) > MAX_DIR_ENTRIES:
+                    raise _refuse("TXT-6", "campaign", f"a directory in the campaign's directory holds more than "
+                                  f"{MAX_DIR_ENTRIES} entries; the search for the chain head's bytes is bounded",
+                                  "keep only the campaign's files and its round projects in the campaign's directory")
+    except (OSError, ValueError):
         return []
+    return sorted(out, key=lambda e: e.name)
+
+
+@dataclasses.dataclass
+class _Scan:
+    """What the search in the other round projects read, for the refusal text."""
+
+    projects: int = 0           # round projects holding at least one model reference
+    references: int = 0         # model references read
+    skipped_records: int = 0    # records not read: too large, unreadable, not JSON
+    skipped_paths: int = 0      # listed paths dropped: not a string, not absolute, a control character
 
 
 class UseChainHead:
@@ -534,15 +573,16 @@ class UseChainHead:
     last accepted round's candidate) and finds their bytes by name and sha256 in two places of the campaign's
     directory, the parent of the round project's directory: (1) the start model directory noted at `campaign create`
     (`CampaignTrust.start_model_dir`, a hint) and (2) the model references of the other round projects in the
-    campaign's directory (their listed files). Every candidate is hashed (links not followed, at most
-    MAX_MODEL_FILE_BYTES) and used only when its sha256 is the keeper's; a file without such a candidate refuses the
-    stage (no fallback, no partial base). The six files are then copied (mode 0644) into the backend output
-    directory `base-model` and listed in the `base` model reference, as `gsm8k_choose_task_and_base` does; the keeper
-    checks the baseline's file hashes against its chain head again at `evaluate_sealed`, so another directory cannot
-    become the base. The head must be exactly the six deployable files (the start model directory too: the
-    `base-model` directory `gsm8k_choose_task_and_base` writes is one). The deployment is the pack's default decoding
-    (SAMPLER and EVAL_SEEDS: greedy), the same in every round, which the keeper pins at the campaign's first round
-    (AN-8); there is no `decoding` param. TXT-6."""
+    campaign's directory (their listed files; paths that are not plain absolute paths are skipped). Every candidate is
+    hashed once (links not followed, at most MAX_MODEL_FILE_BYTES; the same file listed again is not hashed again) and
+    used only when its sha256 is the keeper's; a file without such a candidate refuses the stage (no fallback, no
+    partial base). The six files are then copied (mode 0644, at most the size that was hashed) into the backend output
+    directory `base-model` and listed in the `base` model reference, as `gsm8k_choose_task_and_base` does; a refusal
+    while copying removes the copies this run wrote. The keeper checks the baseline's file hashes against its chain
+    head again at `evaluate_sealed`, so another directory cannot become the base. The head must be exactly the six
+    deployable files (the start model directory too: the `base-model` directory `gsm8k_choose_task_and_base` writes
+    is one). The deployment is the pack's default decoding (SAMPLER and EVAL_SEEDS: greedy), the same in every
+    round, which the keeper pins at the campaign's first round (AN-8); there is no `decoding` param. TXT-6."""
 
     name = "gsm8k_use_chain_head"
     version = "0.1"
@@ -595,15 +635,18 @@ class UseChainHead:
         if not ok or sorted(names) != sorted(DEPLOYABLE):
             raise _refuse("TXT-6", "chain_head", "the keeper's chain head is not the six deployable files "
                           f"({', '.join(DEPLOYABLE)}), each once with a sha256",
-                          "create the campaign with `--start-model` naming a directory that holds exactly these six "
-                          "files (the base-model directory gsm8k_choose_task_and_base writes is one)")
+                          "the start files are signed when the campaign is created and cannot change: create a new "
+                          "campaign with `--start-model` naming a directory that holds exactly these six files (the "
+                          "base-model directory gsm8k_choose_task_and_base writes is one; the README shows how to "
+                          "prepare one)")
         return {f["name"]: f["sha256"] for f in head}
 
     @staticmethod
-    def _recorded(croot: Path, own: Path) -> list[tuple[Path, str, str]]:
+    def _recorded(croot: Path, own: Path, scan: _Scan) -> list[tuple[Path, str, str]]:
         """`(path, listed sha256, project directory name)` of every file the model references of the other round
         projects in the campaign's directory list (directories and records not followed through links; records of
-        at most MAX_RECORD_BYTES). Refused when the directory holds more than MAX_SCANNED_RECORDS records."""
+        at most MAX_RECORD_BYTES; paths that are not plain absolute paths dropped). Refused when the directory holds
+        more than MAX_SCANNED_RECORDS records, or a listing more than MAX_DIR_ENTRIES entries."""
         out, n = [], 0
         for proj in _entries(croot):
             if proj.name == own.name or not proj.is_dir(follow_symlinks=False):
@@ -612,8 +655,9 @@ class UseChainHead:
             try:
                 if not stat.S_ISREG(os.lstat(root / "project.yaml").st_mode) or not _plain_dir(root / "stages"):
                     continue
-            except OSError:
+            except (OSError, ValueError):
                 continue
+            refs = 0
             for st in _entries(root / "stages"):
                 if not st.is_dir(follow_symlinks=False):
                     continue
@@ -627,17 +671,25 @@ class UseChainHead:
                                       "bounded", "keep only the campaign's files and its round projects in the "
                                       "campaign's directory")
                     doc = _read_record(Path(rec.path))
+                    if doc is None:
+                        scan.skipped_records += 1
+                        continue
                     if not (isinstance(doc, dict) and doc.get("schema") == SCHEMA_MODEL_REF
                             and isinstance(doc.get("files"), list)):
                         continue
-                    out += [(Path(f["path"]), f["sha256"], proj.name) for f in doc["files"]
-                            if isinstance(f, dict) and isinstance(f.get("path"), str) and os.path.isabs(f["path"])
-                            and isinstance(f.get("sha256"), str)]
+                    refs += 1
+                    for f in doc["files"]:
+                        if isinstance(f, dict) and _plain_path(f.get("path")) and isinstance(f.get("sha256"), str):
+                            out.append((Path(f["path"]), f["sha256"], proj.name))
+                        else:
+                            scan.skipped_paths += 1
+            scan.references += refs
+            scan.projects += refs > 0
         return out
 
-    def _resolve(self, ctx: StageContext) -> tuple[dict[str, str], dict[str, Path], list[str]]:
-        """(the head `{name: sha256}`, the file holding each name's bytes, the sources used). Refused (TXT-6) unless
-        every file of the head has a candidate whose sha256 is the keeper's."""
+    def _resolve(self, ctx: StageContext) -> tuple[dict[str, str], dict[str, tuple[Path, int]], list[str]]:
+        """(the head `{name: sha256}`, the file holding each name's bytes and its hashed size, the sources used).
+        Refused (TXT-6) unless every file of the head has a candidate whose sha256 is the keeper's."""
         own, campaign = self._campaign(ctx)
         head = self._head(ctx)
         try:
@@ -645,29 +697,40 @@ class UseChainHead:
         except Refused as exc:
             raise _refuse("TXT-6", "campaign", f"the campaign's start model hint is unreadable "
                           f"({exc.problems[0].message})", exc.problems[0].fix) from None
-        found: dict[str, Path] = {}
+        found: dict[str, tuple[Path, int]] = {}
         sources: dict[str, str] = {}
         notes = []
         if start is None:
             notes.append("no start model directory is noted in the campaign's setup record")
         elif not _plain_dir(start):
-            notes.append("the noted start model directory is a link or not a directory (not followed)")
+            notes.append("the noted start model directory is a link, not a directory or not a usable path")
         else:
             for name, sha in head.items():
-                if _candidate_sha256(start / name) == sha:
-                    found[name], sources[name] = start / name, "the start model directory"
-        scanned = 0
+                got = _candidate(start / name)
+                if got is not None and got[0] == sha:
+                    found[name], sources[name] = (start / name, got[1]), "the start model directory"
+        scan = _Scan()
         if len(found) < len(head):
-            recorded = self._recorded(own.parent, own)
-            scanned = len({p for _, _, p in recorded})
-            for path, listed, proj in recorded:
+            hashed: dict[tuple[int, int], str] = {}     # (device, inode) -> sha256: each file hashed once
+            for path, listed, proj in self._recorded(own.parent, own, scan):
                 name = path.name
-                if name in head and name not in found and listed == head[name] and _plain_dir(path.parent) \
-                        and _candidate_sha256(path) == head[name]:
-                    found[name], sources[name] = path, f"round project {proj}"
+                if name not in head or name in found or listed != head[name] or not _plain_dir(path.parent):
+                    continue
+                fid = _file_id(path)
+                if fid is None or hashed.get(fid, head[name]) != head[name]:
+                    continue
+                got = _candidate(path)
+                if got is None:
+                    continue
+                hashed[got[2]] = got[0]
+                if got[0] == head[name]:
+                    found[name], sources[name] = (path, got[1]), f"round project {proj}"
         missing = [n for n in DEPLOYABLE if n not in found]
         if missing:
-            where = "; ".join(notes + [f"model references of {scanned} other round project(s) read"])
+            where = "; ".join(notes + [f"{scan.references} model reference(s) of {scan.projects} other round "
+                                       f"project(s) read, {scan.skipped_records} record(s) skipped (too large, "
+                                       f"unreadable or not JSON), {scan.skipped_paths} listed path(s) skipped (not a "
+                                       "plain absolute path)"])
             raise _refuse("TXT-6", "chain_head", f"no file holds the bytes of the keeper's chain head for "
                           f"{', '.join(missing)} ({where}); every candidate is hashed and only a file with the "
                           "keeper's sha256 is used", _BYTES_FIX)
@@ -677,43 +740,71 @@ class UseChainHead:
         head, _, sources = self._resolve(ctx)
         return Proposal(self.name, f"task: GSM8K final numeric answer; base model: the campaign's chain head "
                         f"({len(head)} files whose sha256 the keeper gives), their bytes found in "
-                        f"{' and '.join(sources)}, copied for the keeper", _base_choices(SAMPLER, EVAL_SEEDS), {"gpu_hours": 0.0})
+                        f"{' and '.join(sources)}, copied for the keeper", _base_choices(SAMPLER, EVAL_SEEDS),
+                        {"gpu_hours": 0.0})
 
     def run(self, ctx: StageContext, decision: dict) -> dict[str, ArtifactRef]:
         head, found, _ = self._resolve(ctx)
         out = _backend(ctx, self.name).new_output_dir(BASE_DIR)
-        files = []
-        for n in DEPLOYABLE:
-            _copy_checked(found[n], out / n, head[n])
-            files.append({"path": str(out / n), "sha256": head[n]})
+        files, written = [], []
+        try:
+            for n in DEPLOYABLE:
+                src, size = found[n]
+                if _copy_checked(src, out / n, head[n], size):
+                    written.append(out / n)
+                files.append({"path": str(out / n), "sha256": head[n]})
+        except BaseException:
+            for p in written:                       # no partial base: what this run wrote goes again
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            raise
         return _write_base(ctx, ctx.stage or self.name, files, SAMPLER, EVAL_SEEDS)
 
     def check(self, ctx: StageContext, outputs: dict[str, ArtifactRef]) -> list[Problem]:
         return _check_base(ctx, outputs, "TXT-6", "rerun gsm8k_use_chain_head", SAMPLER, EVAL_SEEDS)
 
 
-def _copy_checked(src: Path, dst: Path, sha256: str) -> None:
-    """`dst` a mode 0644 copy of `src` whose content has `sha256` (left as it is when already so); the source is opened
-    without following a link and the copy is renamed into place only when its hash is `sha256`. TXT-6 otherwise."""
-    if _same(dst, sha256):
-        return
-    fix = "leave the chain head's files unchanged and run the stage again"
+def _copy_checked(src: Path, dst: Path, sha256: str, size: int) -> bool:
+    """`dst` a mode 0644 copy of `src` whose content has `sha256`; True when this call wrote it. An existing `dst` is
+    kept only when it is that content with a single link (a second hard link elsewhere could change it later); the
+    source is opened without following a link, at most `size` bytes (the size that was hashed) are copied, and the
+    copy is renamed into place only when it is `size` bytes with hash `sha256`. TXT-6 otherwise."""
+    try:
+        kept = os.lstat(dst).st_nlink == 1 and _same(dst, sha256)
+    except (OSError, ValueError):
+        kept = False
+    if kept:
+        return False
     try:
         fd = os.open(src, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    except OSError as exc:
-        raise _refuse("TXT-6", "chain_head", f"{src.name} cannot be opened ({type(exc).__name__})", fix) from None
+    except (OSError, ValueError) as exc:
+        raise _refuse("TXT-6", "chain_head", f"{src.name} cannot be opened ({type(exc).__name__})", _COPY_FIX) \
+            from None
+    grew = False
     with os.fdopen(fd, "rb") as fi:
         if not stat.S_ISREG(os.fstat(fi.fileno()).st_mode):
-            raise _refuse("TXT-6", "chain_head", f"{src.name} is not a regular file", fix)
+            raise _refuse("TXT-6", "chain_head", f"{src.name} is not a regular file", _COPY_FIX)
 
         def write(f, h):
-            for chunk in iter(lambda: fi.read(_CHUNK), b""):
+            nonlocal grew
+            left = min(size, MAX_MODEL_FILE_BYTES)
+            while left > 0:
+                chunk = fi.read(min(_CHUNK, left))
+                if not chunk:
+                    break
                 f.write(chunk)
                 h.update(chunk)
+                left -= len(chunk)
+            grew = bool(fi.read(1))
+            if grew:
+                h.update(b"\0")                     # never the keeper's hash: the copy is not renamed into place
         got = _replace(dst, write, expect=sha256)
-    if got != sha256:
+    if grew or got != sha256:
         raise _refuse("TXT-6", "chain_head", f"{src.name} changed while it was copied: its bytes are no longer the "
-                      "keeper's chain head", fix)
+                      "keeper's chain head", _COPY_FIX)
+    return True
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1092,8 +1183,13 @@ class Smoke(_JobStage):
         if s.get("verdict") != "PASS" or s.get("reasons") != [] or again:
             return [Problem("MM-38", "smoke.verdict", "the smoke record is not a PASS its measurements support",
                             "rerun smoke")]
-        if s.get("profile", self.PROFILE) not in SMOKE_PROFILES or s.get("profile") == self.PROFILE:
-            return [Problem("MM-38", "smoke.profile", "the smoke record names no smoke profile of the pack",
+        try:
+            want = self._profile(ctx)
+        except Refused as exc:
+            return list(exc.problems)
+        # The default record names no profile; any other names the one the stage's param asks for.
+        if s.get("profile", self.PROFILE) != want or s.get("profile") == self.PROFILE:
+            return [Problem("MM-38", "smoke.profile", f"the smoke record is not a run of this stage's profile {want}",
                             "rerun smoke")]
         return []
 

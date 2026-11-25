@@ -320,9 +320,25 @@ runs after `preregister`.
   accepted round's candidate) and finds their bytes by name and sha256 in the start model directory noted at create
   and in the model references of the other round projects in the campaign's directory. Every candidate is hashed (links
   not followed); a file whose bytes are not found with the keeper's hash refuses the stage, and the keeper checks the
-  hashes again at `evaluate_sealed`. The start model directory must hold exactly the six deployable files: the
-  `base-model` directory `gsm8k_choose_task_and_base` writes is one; the hub download is not (it holds other files and no
-  `chat_template.jinja`). Keep it and the earlier rounds' job outputs unchanged while the campaign runs.
+  hashes again at `evaluate_sealed`. Keep the start model directory and the earlier rounds' job outputs unchanged
+  while the campaign runs.
+- **The start model directory** (`campaign create --start-model DIR`) must hold exactly the six deployable files and
+  nothing else: `config.json`, `generation_config.json`, `model.safetensors`, `tokenizer.json`,
+  `tokenizer_config.json`, `chat_template.jinja`. gatedtrain hashes every plain file of the directory and signs that
+  list when the campaign is created, so a wrong directory cannot be fixed later: it needs a new campaign. A Hugging
+  Face download directory is not one (it holds other files, and at the pinned commit no `chat_template.jinja`). The
+  `base-model` directory a `gsm8k_choose_task_and_base` stage writes is one; or prepare one from the download (the
+  template written byte for byte as that stage writes it):
+
+  ```sh
+  mkdir /srv/gatedtrain/models/Qwen3-0.6B-start
+  cd /srv/gatedtrain/models/Qwen3-0.6B
+  cp config.json generation_config.json model.safetensors tokenizer.json tokenizer_config.json \
+     /srv/gatedtrain/models/Qwen3-0.6B-start/
+  python3 -c 'import json; t = json.load(open("tokenizer_config.json", encoding="utf-8"))["chat_template"]; \
+      open("/srv/gatedtrain/models/Qwen3-0.6B-start/chat_template.jinja", "wb").write(t.encode("utf-8"))'
+  chmod 0644 /srv/gatedtrain/models/Qwen3-0.6B-start/*
+  ```
 - **Smoke on the LoRA path.** `smoke` runs `lora_smoke`, so MM-38 judges the LoRA run; `update_lora` requires a smoke
   PASS of `lora_smoke` (and `gsm8k_train` one of the full-parameter `smoke`).
 - **Replay.** `build_targeted_train_set` gets the empty replay record of `empty_replay`: replay from the regression
@@ -361,6 +377,8 @@ rootful-access check does not cover sudo, and `rootless = true` in the host file
 - The scorer reads the final number only; the training reward (math-verify) is a different function, so a gain on the
   sealed set is measured by `gsm8k_answer`, not by the training reward.
 - The runtime venv must be built without bytecode and kept under 100,000 entries.
+- `use_chain_head` hashes the chain head's files each time it is planned or run (about 2.4 GB for a float32 merged
+  model, a few seconds to a minute depending on the disk), and once more while it copies them.
 - A prototype: the models it trains are not promotable.
 
 ## Settings that depend on the GPU

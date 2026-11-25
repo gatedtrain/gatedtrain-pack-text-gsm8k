@@ -297,7 +297,7 @@ class ChainHeadTests(ChainLayout):
                  "not a list": {"files": self.start_files}, "bad hash": self.start_files[:5] +
                  [{"name": SIX[5], "sha256": "md5:00"}]}
         for what, head in cases.items():
-            with self.subTest(what), mock.patch.object(stages, "_candidate_sha256", side_effect=AssertionError("read")):
+            with self.subTest(what), mock.patch.object(stages, "_candidate", side_effect=AssertionError("read")):
                 with self.assertRaises(Refused) as cm:
                     self.use(head)
                 self.assertRule(cm, "TXT-6", "chain_head")
@@ -381,3 +381,128 @@ class OutsideCampaignTests(ChainLayout):
         with self.assertRaises(Refused) as cm:
             UseChainHead().run(self.ctx(trust=FakeKeeper(self.start_files)), {})
         self.assertRule(cm, "TXT-6", "campaign")
+
+
+class CraftedSourceTests(ChainLayout):
+    """Review fix round 1: a crafted record or a changing source refuses (TXT-6 with a fix), never crashes, never
+    leaves a partial base, and never blocks a later round whose bytes exist elsewhere."""
+
+    def crafted_ref(self, paths):
+        """Round 1's record listing `paths` with the keeper's hashes, the real bytes in a second ref after it."""
+        rec = {"schema": SCHEMA_MODEL_REF, "schema_version": 1, "generator": stages.GENERATOR, "label": "candidate",
+               "files": [{"path": p, "sha256": f["sha256"]} for p, f in zip(paths, self.start_files)]}
+        self.proj.write_artifact("a_crafted", "model", rec, SCHEMA_MODEL_REF)
+
+    def test_crafted_paths_are_skipped_not_crashing(self):
+        """In an earlier round's record, paths with NUL, a newline, a tab or DEL and a relative path are skipped and
+        counted (5); an overlong path reaches the OS, which refuses it (ENAMETOOLONG: no candidate). The stage refuses
+        with a fix instead of crashing, and the real bytes listed by another record are still found."""
+        self.write_setup(None)
+        bad = ["/x\u0000y/" + SIX[0], "/x\ny/" + SIX[1], "/x\ty/" + SIX[2], "/x\u007fy/" + SIX[3],
+               "/" + "a" * 5000 + "/" + SIX[4], "relative/" + SIX[5]]
+        self.crafted_ref(bad)
+        r1 = self.proj
+        self.round_project(2)
+        with self.assertRaises(Refused) as cm:
+            self.use(self.start_files)                                  # nothing else holds the bytes
+        self.assertRule(cm, "TXT-6", "chain_head", "fix", "5 listed path(s) skipped")
+        self.assertNoBase()
+        self.model_ref(r1, "update_lora", [(self.start / f["name"], f["sha256"]) for f in self.start_files])
+        ctx, out = self.use(self.start_files)
+        self.assertEqual(UseChainHead().check(ctx, out), [])
+
+    def test_value_errors_in_paths_are_refusals(self):
+        """A path the OS refuses with ValueError (NUL) where it is opened or listed: the start hint (a setup record
+        written by hand), a hashed candidate and a copied source."""
+        self.assertIsNone(stages._candidate(Path("/x\u0000y")))
+        self.assertFalse(stages._plain_dir(Path("/x\u0000y")))
+        with self.assertRaises(Refused) as cm:
+            stages._copy_checked(Path("/x\u0000y"), self.tmp / "dst", self.start_files[0]["sha256"], 1)
+        self.assertRule(cm, "TXT-6", "chain_head", "fix")
+        with mock.patch("gatedtrain.ainative.campaign_client.CampaignTrust.start_model_dir",
+                        return_value=Path("/x\u0000y")):
+            with self.assertRaises(Refused) as cm:
+                self.use(self.start_files)
+        self.assertRule(cm, "TXT-6", "chain_head")
+        self.assertNoBase()
+
+    def test_counts_name_skipped_records(self):
+        self.write_setup(None)
+        big = self.proj.root / "stages" / "huge"
+        big.mkdir(parents=True)
+        (big / "model.json").write_bytes(b"{not json")
+        self.model_ref(self.proj, "other", [(self.tmp / "nowhere" / SIX[0], self.start_files[0]["sha256"])])
+        self.round_project(2)
+        with self.assertRaises(Refused) as cm:
+            self.use(self.start_files)
+        self.assertRule(cm, "TXT-6", "1 other round project(s)", "1 model reference(s)",
+                        "1 record(s) skipped")
+
+    def test_source_that_grows_after_hashing_is_refused(self):
+        real = UseChainHead._resolve
+
+        def grow(stage, ctx):
+            out = real(stage, ctx)
+            with open(self.start / SIX[2], "ab") as f:
+                f.write(b"more")
+            return out
+        with mock.patch.object(UseChainHead, "_resolve", grow), self.assertRaises(Refused) as cm:
+            self.use(self.start_files)
+        self.assertRule(cm, "TXT-6", SIX[2], "fix")
+        self.assertNoBase()
+
+    def test_refusal_mid_copy_removes_what_it_wrote(self):
+        """The third file changes after the search: the two copies already written are removed again."""
+        real = UseChainHead._resolve
+
+        def change(stage, ctx):
+            out = real(stage, ctx)
+            (self.start / SIX[2]).write_bytes(b"other weights, same name\n"[:len(f"start {SIX[2]}\n")])
+            return out
+        with mock.patch.object(UseChainHead, "_resolve", change), self.assertRaises(Refused) as cm:
+            self.use(self.start_files)
+        self.assertRule(cm, "TXT-6", SIX[2], "changed while it was copied")
+        self.assertNoBase()
+
+    def test_kept_copy_with_another_link_is_replaced(self):
+        """A kept identical copy is reused only when it has one link: a hard link elsewhere could change it later."""
+        _, out = self.use(self.start_files)
+        p = Path(self.proj.read_artifact(out["base"])["files"][0]["path"])
+        os.link(p, self.tmp / "alias")
+        ino = os.stat(p).st_ino
+        self.use(self.start_files)
+        self.assertNotEqual(os.stat(p).st_ino, ino)
+        self.assertEqual(os.stat(p).st_nlink, 1)
+
+    def test_same_file_listed_many_times_is_hashed_once(self):
+        """Five records list the same wrong files under the keeper's hashes (and one of them through a hard link):
+        each file is hashed once."""
+        self.write_setup(None)
+        agent = self.tmp / "agent-model"
+        write_model(agent, "agent")
+        os.link(agent / SIX[2], self.tmp / "alias.safetensors")
+        (self.tmp / "aliasdir").mkdir()
+        os.rename(self.tmp / "alias.safetensors", self.tmp / "aliasdir" / SIX[2])
+        for i in range(5):
+            self.model_ref(self.proj, f"copy{i}", [(agent / f["name"], f["sha256"]) for f in self.start_files])
+        self.model_ref(self.proj, "copy5", [(self.tmp / "aliasdir" / SIX[2], self.start_files[2]["sha256"])])
+        self.round_project(2)
+        real = stages._candidate
+        with mock.patch.object(stages, "_candidate", side_effect=real) as spy, self.assertRaises(Refused):
+            self.use(self.start_files)
+        self.assertEqual(spy.call_count, len(SIX))
+
+    def test_directory_listings_are_bounded(self):
+        for i in range(5):
+            (self.croot / f"junk{i}").mkdir()
+        with mock.patch.object(stages, "MAX_DIR_ENTRIES", 3):
+            self.write_setup(None)
+            with self.assertRaises(Refused) as cm:
+                self.use(self.start_files)
+        self.assertRule(cm, "TXT-6", "campaign", "fix")
+        self.assertNoBase()
+
+    def test_wrong_head_names_need_a_new_campaign(self):
+        with self.assertRaises(Refused) as cm:
+            self.use(self.start_files[:5])
+        self.assertRule(cm, "TXT-6", "chain_head", "new campaign", "signed")

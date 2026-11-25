@@ -516,6 +516,16 @@ class SmokeProfileTests(LoraLayout):
         self.assertEqual(self.argvs[-1][self.argvs[-1].index("--profile") + 1], "smoke")
         self.assertEqual(Smoke().check(ctx, out), [])
 
+    def test_smoke_check_ties_the_record_to_the_param(self):
+        inputs = self.upto_recipe()
+        lora_ctx = self.ctx("smoke_lora", inputs, {**self.params, "profile": "lora_smoke"}, gpu=True)
+        lora = Smoke().run(lora_ctx, {})
+        default_ctx, full = self.smoke(inputs)
+        self.assertEqual(Smoke().check(lora_ctx, lora), [])
+        self.assertEqual(Smoke().check(default_ctx, full), [])
+        self.assertEqual([p.field for p in Smoke().check(default_ctx, lora)], ["smoke.profile"])
+        self.assertEqual([p.field for p in Smoke().check(lora_ctx, full)], ["smoke.profile"])
+
     def test_smoke_profile_refused(self):
         inputs = self.upto_recipe()
         for bad in ("full", "lora_full", "lora_medium", 3, None):

@@ -107,6 +107,19 @@ class RoundPipelineTests(unittest.TestCase):
         self.assertIn("campaign-round.yaml", flat)
         self.assertIn("replay from the regression sets is not wired in milestone 1", flat)
 
+    def test_readme_start_model_directory_and_plan_cost(self):
+        """The start model directory: exactly the six deployable files, named; the hub download is not one; how to
+        prepare it; the plan's hashing cost is a known limit."""
+        flat = " ".join((REPO / "README.md").read_text().split())
+        section = flat[flat.index("## Campaign rounds"):]
+        for name in stages.DEPLOYABLE:
+            self.assertIn(f"`{name}`", section)
+        for words in ("exactly the six deployable files", "Hugging Face download", "a new campaign",
+                      "chat_template.jinja"):
+            self.assertIn(words, section)
+        limits = flat[flat.index("## Limits"):]
+        self.assertIn("hashes the chain head's files", limits)
+
 
 class EmptyReplayTests(unittest.TestCase):
     def setUp(self):
