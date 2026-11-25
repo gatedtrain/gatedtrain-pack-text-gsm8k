@@ -10,10 +10,13 @@ the `nvidia-smi` probe raise (`run_cli._forbid_real_tools`), so no code path can
 
 The fake runtimes run `gatedtrain.testing.fake_runtime.subprocess_handler` for every container, which would run the
 container's script on the host; here it is replaced, before the switches take it, by `handler`, which plays the
-script instead (`_pack_fakes`): the pack's training job (`/inputs/train_grpo.py`) or its batch generator
-(`/gen/generate_vllm.py`, answering with the labels of the intake data file named by `GATEDTRAIN_PACK_TEST_LABELS`
-and appending the sampler document it is given to `GATEDTRAIN_PACK_TEST_SAMPLER_LOG` when that is set).
-Any other container command fails the run.
+script instead (`_pack_fakes`): the pack's training job (`/inputs/train_grpo.py`; a LoRA job, with `--lora-rank`, by
+`play_lora_training` with the model's lineage in its bytes) or its batch generator (`/gen/generate_vllm.py` in the
+keeper's container, `/inputs/generate_vllm.py` in the dev generation job), answering with the labels of the data file
+named by `GATEDTRAIN_PACK_TEST_LABELS`. By default the generator is played (`play_inference`, which appends the
+sampler document it is given to `GATEDTRAIN_PACK_TEST_SAMPLER_LOG` when that is set); when
+`GATEDTRAIN_PACK_TEST_GENERATOR_LOG` names a file, the container's own `generate_vllm.py` runs on the oracle vLLM
+(`play_generator`) and logs its counts there. Any other container command fails the run.
 """
 
 from __future__ import annotations
@@ -25,10 +28,12 @@ from pathlib import Path
 
 from gatedtrain.testing import fake_runtime
 
-from _pack_fakes import labels_by_input, play_inference, play_training
+from _pack_fakes import labels_by_input, play_generator, play_inference, play_lora_training, play_training
 
 LABELS_ENV = "GATEDTRAIN_PACK_TEST_LABELS"
 SAMPLER_LOG_ENV = "GATEDTRAIN_PACK_TEST_SAMPLER_LOG"     # where the batch generator's play logs its sampler documents
+GENERATOR_LOG_ENV = "GATEDTRAIN_PACK_TEST_GENERATOR_LOG"  # set: run the real generate_vllm.py on the oracle, log here
+GENERATOR_SCRIPTS = ("/gen/generate_vllm.py", "/inputs/generate_vllm.py")   # the keeper's container, the dev job
 SWITCHES = (("GATEDTRAIN_TEST_BACKEND_RUNTIME", "_fake_backend_runtime"),
             ("GATEDTRAIN_TEST_HOST_VIEW", "_fake_host_view"),
             ("GATEDTRAIN_TEST_KEEPER_RUNTIME", "_fake_keeper_runtime"))
@@ -45,11 +50,15 @@ def load_run_cli(src: str):
 def handler(run_spec, host_path) -> int:
     argv = list(run_spec.argv)
     if "/inputs/train_grpo.py" in argv:
+        if "--lora-rank" in argv:
+            return play_lora_training(run_spec, host_path, lineage=True)
         return play_training(run_spec, host_path)
-    if "/gen/generate_vllm.py" in argv:
+    if any(script in argv for script in GENERATOR_SCRIPTS):
+        labels = labels_by_input(Path(os.environ[LABELS_ENV]))
+        if os.environ.get(GENERATOR_LOG_ENV):
+            return play_generator(run_spec, host_path, labels, Path(os.environ[GENERATOR_LOG_ENV]))
         log = os.environ.get(SAMPLER_LOG_ENV)
-        return play_inference(run_spec, host_path, labels_by_input(Path(os.environ[LABELS_ENV])),
-                              Path(log) if log else None)
+        return play_inference(run_spec, host_path, labels, Path(log) if log else None)
     print("fake_cli: unexpected container command")
     return 99
 

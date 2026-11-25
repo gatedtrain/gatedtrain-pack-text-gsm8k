@@ -10,13 +10,20 @@
   seed and item in `/out/predictions.jsonl`, "The answer is <label>" for a model whose `model.safetensors` starts
   with `full step` (the candidate) and "The answer is 0" for any other model (the base). The labels come from an
   intake data file (`{"input", "label"}` lines) keyed by input, since the container's items carry inputs only.
+- `play_generator` runs the container's own `generate_vllm.py` instead, with `oracle_vllm` as its `vllm`: answers by
+  the model's lineage (`model_generation`, the `gen N` mark `play_lora_training(lineage=True)` writes) and the item's
+  kind (math prompt or the multiple-choice letter prompt), for the campaign end to end.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
+import re
+import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -132,17 +139,33 @@ def fake_lora_trainer(mark: str):
                            processing_class=FakeSaver(TOKENIZER_FILES, f"{mark} tokenizer"))
 
 
-def play_lora_training(run_spec, host_path, *, rewards=(1.0, 0.0) * 4, texts=None, peak_gb=19.8, chmod=True) -> int:
+_GENERATION = re.compile(rb"\bgen ([0-9]+)\b")
+
+
+def model_generation(model_dir: Path) -> int:
+    """The lineage of a fake model: N when its `model.safetensors` holds `gen N` (a LoRA run played with
+    `lineage=True` on a base of generation N-1), else 0 (a start model)."""
+    found = _GENERATION.search((Path(model_dir) / "model.safetensors").read_bytes())
+    return int(found.group(1)) if found else 0
+
+
+def play_lora_training(run_spec, host_path, *, rewards=(1.0, 0.0) * 4, texts=None, peak_gb=19.8, chmod=True,
+                       lineage=False) -> int:
     """`train_grpo.py --profile <smoke|full> --lora-rank ...`: the samples and memory logs of `play_training`, cuts
     that hold the adapter and the training state but no full weights (TRL saves a PEFT model's adapter only), then the
     script's own `save_lora_outputs` on a fake trainer: `adapter/` and `merged/`, whose full-weight files hold
-    `<profile> step <N> merged <name>` (so a merged full run starts with CANDIDATE_MARK)."""
+    `<profile> step <N> merged <name>` (so a merged full run starts with CANDIDATE_MARK). With `lineage`, the mark
+    also names the model's generation, one more than the base's (`<profile> step <N> gen <G> merged <name>`), so
+    each round of a campaign makes other bytes and the oracle (`oracle_vllm`) knows which model it runs."""
     argv = list(run_spec.argv)
     profile = argv[argv.index("--profile") + 1]
     assert "--lora-rank" in argv, argv
     out = host_path("/out")
     assert host_path("/inputs/base-model/model.safetensors").is_file()
     steps, save = (10, 5) if profile == "smoke" else (100, 25)
+    mark = f"{profile} step {steps}"
+    if lineage:
+        mark += f" gen {model_generation(host_path('/inputs/base-model')) + 1}"
     reward = SCRIPT.GSM8KReward(out / "samples.jsonl", 8)
     for step in range(steps):
         rows = [r for r in range(2) for _ in range(8)]
@@ -160,7 +183,7 @@ def play_lora_training(run_spec, host_path, *, rewards=(1.0, 0.0) * 4, texts=Non
                 _write_0600(cut / name, f"{profile} step {step + 1} {name}\n")
             if chmod:
                 SCRIPT.chmod_checkpoint(cut)
-    trainer = fake_lora_trainer(f"{profile} step {steps}")
+    trainer = fake_lora_trainer(mark)
     if chmod:
         SCRIPT.save_lora_outputs(trainer, out)
     else:                                   # the files as a script without the chmod would leave them
@@ -200,3 +223,111 @@ def play_inference(run_spec, host_path, labels: dict, sampler_log: Path | None =
                                     allow_nan=False))
     (arg("--out") / "predictions.jsonl").write_text("".join(f"{line}\n" for line in lines), encoding="utf-8")
     return 0
+
+
+# The oracle: what a fake model of generation G answers (`oracle_vllm`). A math item (GSM8K prompt) is answered
+# right when its label is below MATH_REACH[G] (generations past the table answer every label); a multiple-choice item
+# (letter prompt) is answered right when the sha256 of its input, as an integer modulo 10, is below MC_REACH[G]. So
+# model_0 (G 0) gets labels below 100 and about 7 in 10 choice items; round 1's candidate (G 1) labels below 1000 and
+# about 8 in 10 (better on S, R holds); round 2's candidate (G 2) every label but about 3 in 10 (better on S than G 1,
+# regresses on R). Answers are deterministic, so greedy decoding's control seed (AN-26) sees the same predictions.
+# A wrong math answer is the label plus one; a wrong letter is the next letter; a right letter comes after prose that
+# names another capital letter, so the scorer must take the `<answer>` tag over the prose.
+MATH_REACH = (100, 1000)
+MC_REACH = (7, 8, 3)
+CHAT_USER, CHAT_ASSISTANT = "<|user|>", "<|assistant|>"
+
+
+def _mc_bucket(text: str) -> int:
+    return int(hashlib.sha256(text.encode("utf-8")).hexdigest(), 16) % 10
+
+
+def oracle_answer(kind: str, text: str, label: str, generation: int) -> str:
+    """The completion of a fake model of `generation` for an item `text` of `kind` ("math" or "mc")."""
+    if kind == "math":
+        right = generation >= len(MATH_REACH) or int(label) < MATH_REACH[generation]
+        return f"Add the two numbers. The answer is {label if right else int(label) + 1}"
+    right = _mc_bucket(text) < MC_REACH[min(generation, len(MC_REACH) - 1)]
+    letter = label if right else "ABCD"[("ABCD".index(label) + 1) % 4]
+    return f"A first reading suggests otherwise, but the best choice is clear. <answer>{letter}</answer>"
+
+
+def oracle_vllm(script, labels: dict, log: Path | None = None) -> types.ModuleType:
+    """A stand-in `vllm` module for the real `generate_vllm.py` (`script`, the loaded file): `LLM(model=...)` reads
+    the model's generation (`model_generation`), the tokenizer wraps the user message, and `generate` recovers each
+    item's raw input from the prompt the script built (the letter prompt means a multiple-choice item, whose input is
+    the sentinel line and the body; the math prompt a math item) and answers by `oracle_answer` with the label of that
+    input in `labels`. An unknown prompt or input raises. With `log`, each `generate` call appends one JSON line of
+    counts and engine facts (never an input or answer)."""
+    math_head, mc_head = script.PROMPT.split("{}")[0], script.MC_PROMPT.split("{}")[0]
+    mod = types.ModuleType("vllm")
+
+    class SamplingParams:
+        def __init__(self, temperature=1.0, top_p=1.0, max_tokens=16, seed=None):
+            self.temperature, self.top_p, self.max_tokens, self.seed = temperature, top_p, max_tokens, seed
+
+    class Tokenizer:
+        @staticmethod
+        def apply_chat_template(messages, *, tokenize, add_generation_prompt, enable_thinking):
+            assert (tokenize, add_generation_prompt, enable_thinking) == (False, True, False)
+            [message] = messages
+            return CHAT_USER + message["content"] + CHAT_ASSISTANT
+
+    class LLM:
+        def __init__(self, model, **kwargs):
+            self.generation, self.kwargs = model_generation(Path(model)), kwargs
+
+        def get_tokenizer(self):
+            return Tokenizer()
+
+        def generate(self, prompts, params):
+            counts = {"math": 0, "mc": 0}
+            outs = []
+            for prompt in prompts:
+                assert prompt.startswith(CHAT_USER) and prompt.endswith(CHAT_ASSISTANT), "not the chat template"
+                content = prompt[len(CHAT_USER):-len(CHAT_ASSISTANT)]
+                if content.startswith(mc_head):
+                    kind, text = "mc", f"{script.MC4_SENTINEL}\n{content[len(mc_head):]}"
+                elif content.startswith(math_head):
+                    kind, text = "math", content[len(math_head):]
+                else:
+                    raise AssertionError("a prompt that is neither the math nor the letter prompt")
+                counts[kind] += 1
+                completion = SimpleNamespace(text=oracle_answer(kind, text, labels[text], self.generation))
+                outs.append(SimpleNamespace(outputs=[completion]))
+            if log is not None:
+                with open(log, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({**counts, "generation": self.generation, "seed": params.seed,
+                                        "temperature": params.temperature,
+                                        "greedy_engine": self.kwargs.get("max_num_seqs") == 1
+                                        and self.kwargs.get("enable_prefix_caching") is False}) + "\n")
+            return outs
+
+    mod.LLM, mod.SamplingParams = LLM, SamplingParams
+    return mod
+
+
+GENERATOR_FLAGS = ("--items", "--sampler", "--model", "--out")
+
+
+def play_generator(run_spec, host_path, labels: dict, log: Path | None = None) -> int:
+    """Run the container's own `generate_vllm.py` (the file mounted at the script's container path, loaded by path)
+    in this process with `oracle_vllm` as `vllm`, its paths translated to the host. The process environment and
+    `sys.modules["vllm"]` are restored afterwards."""
+    argv = list(run_spec.argv)
+    [script_path] = [a for a in argv if a.endswith("/generate_vllm.py")]
+    spec_ = importlib.util.spec_from_file_location("pack_generate_vllm_in_fake_container", host_path(script_path))
+    script = importlib.util.module_from_spec(spec_)
+    spec_.loader.exec_module(script)
+    args = [x for flag in GENERATOR_FLAGS for x in (flag, str(host_path(argv[argv.index(flag) + 1])))]
+    saved_env, saved_vllm = dict(os.environ), sys.modules.get("vllm")
+    sys.modules["vllm"] = oracle_vllm(script, labels, log)
+    try:
+        return script.main(args)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved_env)
+        if saved_vllm is None:
+            sys.modules.pop("vllm", None)
+        else:
+            sys.modules["vllm"] = saved_vllm

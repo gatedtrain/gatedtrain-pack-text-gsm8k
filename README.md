@@ -351,6 +351,11 @@ runs after `preregister`.
   sets is not wired in milestone 1 (the keeper gives counts of a regression set's released rows, not the rows).
 - **Report.** The `report` stage of a round project gets the keeper's signed round result instead of a project report;
   when the round's test passed, the keeper runs the campaign's regression check itself before it signs the result.
+- **Tested on the CPU only.** `tests/test_e2e_campaign_fake.py` runs a two-round campaign through gatedtrain's command
+  line and a real (same-user) keeper process: create with a converted multiple-choice regression set, confirm, approve,
+  round 1 accepted, round 2 better on the target but regressing on the regression set and not accepted, close, verify.
+  The containers, the training jobs and vLLM are fakes there (the test's docstring lists what is real and what is
+  not); no campaign has run on a GPU.
 
 Rules: TXT-6 (the campaign round's dev split, failure report and chain-head base), TXT-7 (training mix and replay).
 

@@ -60,7 +60,7 @@ TRIPWIRE = "#!/bin/sh\necho \"$0 $*\" >> '{mark}'\nexit 1\n"
 # the switches and pack variables this test sets itself where it means to.
 _OWN_ENV = ("GATEDTRAIN_TEST_BACKEND_RUNTIME", "GATEDTRAIN_TEST_KEEPER_RUNTIME", "GATEDTRAIN_TEST_HOST_VIEW",
             "GATEDTRAIN_PACK_TEXT_GSM8K_RUNTIME", scenario.EVAL_PYTHON_ENV, "GATEDTRAIN_PACK_TEST_LABELS",
-            "GATEDTRAIN_PACK_TEST_SAMPLER_LOG")
+            "GATEDTRAIN_PACK_TEST_SAMPLER_LOG", "GATEDTRAIN_PACK_TEST_GENERATOR_LOG")
 
 
 def base_env() -> dict[str, str]:
