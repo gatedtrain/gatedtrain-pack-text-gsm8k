@@ -70,6 +70,9 @@ work as in 0.2.0, apart from the generator hash below.
   lock and the CUDA image are unchanged.
 - **`campaign create --start-model DIR`** must name a directory holding exactly the six deployable files, not a
   Hugging Face download directory (see [Campaign rounds](#campaign-rounds)).
+- CI tests against gatedtrain v0.8.0 (its tag for the source checkout of the end to end's harness, and
+  `gatedtrain==0.8.0` from PyPI). The owner tags and publishes gatedtrain v0.8.0 first: until then this repository's
+  CI fails at that checkout.
 
 Known limits of this release:
 

@@ -10,6 +10,9 @@ import gatedtrain_pack_text_gsm8k
 REPO = Path(gatedtrain_pack_text_gsm8k.__file__).resolve().parent.parent.parent
 VERSION = "0.4.0"                       # 0.3.1 is the public release before the campaign stages
 GATEDTRAIN_PIN = "gatedtrain>=0.8,<0.9"
+# The gatedtrain release CI tests against: its tag for the source checkout (the end to end's harness) and the same
+# version from PyPI. The owner tags and publishes it; until then CI cannot pass (README "Changes in 0.3.0").
+GATEDTRAIN_TAG, GATEDTRAIN_TESTED = "v0.8.0", "gatedtrain==0.8.0"
 
 
 def flat_readme() -> str:
@@ -31,6 +34,19 @@ class ReleaseTests(unittest.TestCase):
         tags = [line.split("@v")[1].split('"')[0] for line in text.splitlines()
                 if "gatedtrain-pack-text-gsm8k@v" in line]
         self.assertEqual(tags, [VERSION, VERSION])
+
+    def test_ci_tests_against_the_gatedtrain_release(self):
+        import yaml
+        flow = yaml.safe_load((REPO / ".github" / "workflows" / "test.yml").read_text())
+        steps = flow["jobs"]["test"]["steps"]
+        refs = [s["with"]["ref"] for s in steps if str(s.get("with", {}).get("repository")).endswith("/gatedtrain")]
+        self.assertEqual(refs, [GATEDTRAIN_TAG])
+        installs = [s["run"] for s in steps if "pip install" in s.get("run", "")]
+        self.assertEqual(len(installs), 1)
+        self.assertIn(f'"{GATEDTRAIN_TESTED}"', installs[0])
+        notes = flat_readme()
+        notes = notes[notes.index(f"## Changes in {VERSION}"):]
+        self.assertIn(f"CI tests against gatedtrain {GATEDTRAIN_TAG}", notes[:notes.index("## ", 3)])
 
     def test_release_notes(self):
         flat = flat_readme()
