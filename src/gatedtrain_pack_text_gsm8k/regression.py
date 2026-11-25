@@ -17,7 +17,8 @@ Each output row is `{"input": <string>, "label": "A".."D"}`. The input is the st
 newline, the question, then `A. ...` to `D. ...` on their own lines. The sentinel makes the generator use its letter
 prompt (the keeper runs one generator per model and has no per-set prompt: this is a pack-level workaround, and a
 per-set prompt in the registration is the proper fix for a later version). Duplicates are found by the sha256 of the
-question text; the first is kept and the count is reported; the same question with another label is refused.
+rendered input (question and choices): the first is kept and the count is reported; the same rendered input with
+another label is refused; the same stem with other choices is a different row.
 Refusals name line numbers and reasons only, never row content, because the data may be sealed later. Fewer than
 `MIN_ROWS` rows after de-duplication is refused with the count and the fix.
 
@@ -48,8 +49,17 @@ LETTERS = "ABCD"
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
-def question_hash(question: str) -> str:
-    return hashlib.sha256(question.encode("utf-8")).hexdigest()
+# The source is read whole; MMLU's test split is a few MB, so this bound only stops a wrong or hostile file.
+MAX_SOURCE_BYTES = 256 * 1024 * 1024
+# The refusal list in the summary shows at most this many lines (the total is always given in `refused_total`).
+MAX_REFUSED_SHOWN = 100
+# d_R, the non-inferiority margin the pointer proposes (design 5.6 call); the person confirms it.
+DEFAULT_MARGIN = 0.05
+
+
+def input_hash(rendered: str) -> str:
+    """sha256 of the rendered input string (question and choices): the key for de-duplication."""
+    return hashlib.sha256(rendered.encode("utf-8")).hexdigest()
 
 
 def _choices(row: dict) -> list[str] | None:
@@ -91,6 +101,29 @@ def _parse(line: str) -> tuple[str, str, str] | str:
     return row["question"], f"{MC4_SENTINEL}\n{body}", label
 
 
+def _write_new(dst: Path, data: bytes) -> None:
+    """Create `dst` (which must not exist) with `data`, all or nothing: written and synced to a temporary file beside
+    it, then linked to `dst` (a link fails if `dst` appeared meanwhile) and the temporary name removed. The mode follows
+    the owner's umask. (data.py still writes in place and sets 0644: an inconsistency kept to leave it unchanged.)"""
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o666)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.link(tmp, dst)
+        except FileExistsError:
+            raise Refused([Problem("TXT-1", "dst", "the destination file already exists",
+                                   "choose a new --dst")]) from None
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
 def convert(src: Path, dst: Path, expect_sha256: str | None = None) -> dict[str, Any]:
     """Write `dst` and return `{"rows", "duplicates", "refused", "src_sha256", "sha256_checked"}`. When any line is
     refused nothing is written. Raises Refused for an existing destination, an unreadable or empty source, a source
@@ -104,6 +137,9 @@ def convert(src: Path, dst: Path, expect_sha256: str | None = None) -> dict[str,
             raise Refused([Problem("TXT-1", "expect_sha256", "not a 64-digit hex sha256",
                                    "pass the hash the converter printed when you first read the file")])
     try:
+        if Path(src).stat().st_size > MAX_SOURCE_BYTES:
+            raise Refused([Problem("TXT-1", "src", f"the source is larger than {MAX_SOURCE_BYTES} bytes",
+                                   "pass the JSONL export of one split, not an archive")])
         raw = Path(src).read_bytes()
         text = raw.decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:
@@ -129,16 +165,18 @@ def convert(src: Path, dst: Path, expect_sha256: str | None = None) -> dict[str,
             refused.append({"line": no, "reason": got})
             continue
         question, rendered, label = got
-        key = question_hash(question)
+        key = input_hash(rendered)
         if key in seen:
             if seen[key] != label:
-                refused.append({"line": no, "reason": "the same question has a different label on an earlier line"})
+                refused.append({"line": no, "reason": "the same question and choices have a different label on an "
+                                "earlier line"})
             else:
                 duplicates += 1
             continue
         seen[key] = label
         kept.append((rendered, label))
-    summary = {"rows": 0, "duplicates": duplicates, "refused": refused, "src_sha256": digest,
+    summary = {"rows": 0, "duplicates": duplicates, "refused": refused[:MAX_REFUSED_SHOWN],
+               "refused_total": len(refused), "src_sha256": digest,
                "sha256_checked": expect_sha256 is not None}
     if refused:
         return summary
@@ -147,13 +185,7 @@ def convert(src: Path, dst: Path, expect_sha256: str | None = None) -> dict[str,
                                f"duplicates; a regression set needs at least {MIN_ROWS:,}",
                                f"use a source with {MIN_ROWS - len(kept):,} more distinct questions (the full split)")])
     data = "".join(json.dumps({"input": i, "label": lab}, ensure_ascii=False) + "\n" for i, lab in kept).encode("utf-8")
-    try:
-        fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-    except FileExistsError:
-        raise Refused([Problem("TXT-1", "dst", "the destination file already exists", "choose a new --dst")]) from None
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
-    os.chmod(dst, 0o644)
+    _write_new(dst, data)
     summary["rows"] = len(kept)
     return summary
 

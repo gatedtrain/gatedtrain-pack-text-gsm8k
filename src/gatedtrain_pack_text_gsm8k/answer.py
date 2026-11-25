@@ -71,9 +71,10 @@ def score(prediction: Any, label: Any) -> float:
     return 1.0 if got is not None and got == normalise(label) else 0.0
 
 
-# A standalone ASCII letter A-D: not next to another ASCII letter, digit or underscore.
-_LETTER = re.compile(r"(?<![A-Za-z0-9_])[A-D](?![A-Za-z0-9_])")
-_ANSWER_TAG = re.compile(r"<answer>\s*([A-D])\s*</answer>")
+# `<answer>...</answer>`, the form the multiple-choice prompt asks for.
+_ANSWER_TAG = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
+# A lone letter and nothing else: B, (B), B. or B) (ASCII only).
+_LONE_LETTER = re.compile(r"([A-D])|\(([A-D])\)|([A-D])[.)]")
 _MC_LABELS = frozenset("ABCD")
 
 
@@ -83,13 +84,18 @@ def label_ok_mc(label: Any) -> bool:
 
 
 def extract_mc(response: str) -> str | None:
-    """The letter of the last `<answer>X</answer>` if there is one (the form the multiple-choice prompt asks for; it
-    also keeps a stray capital "A" in the reasoning from counting), else the last standalone A-D letter, else None."""
+    """The chosen letter, or None. A tag decides everything: the content of the last `<answer>...</answer>` is the
+    letter if, stripped, it is exactly one of A-D; any other content, or an unclosed `<answer>`, gives None and prose
+    letters are not consulted. With no tag at all, only a response that is, stripped, a lone letter (`B`, `(B)`, `B.`,
+    `B)`) counts. Letters inside reasoning prose never count, so a stray capital "A" cannot be mistaken for a choice."""
     tags = _ANSWER_TAG.findall(response)
     if tags:
-        return tags[-1]
-    found = _LETTER.findall(response)
-    return found[-1] if found else None
+        content = tags[-1].strip()
+        return content if content in _MC_LABELS else None
+    if "<answer>" in response:
+        return None
+    m = _LONE_LETTER.fullmatch(response.strip())
+    return next(g for g in m.groups() if g) if m else None
 
 
 def score_mc(output: Any, label: Any) -> float:

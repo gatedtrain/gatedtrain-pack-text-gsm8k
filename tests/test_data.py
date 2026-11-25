@@ -69,6 +69,14 @@ class ConvertTests(unittest.TestCase):
         res = convert(s, self.tmp / "o.jsonl")
         self.assertEqual([r["line"] for r in res["refused"]], [2, 3, 4, 5])
 
+    def test_question_starting_with_the_mc_sentinel_is_refused_by_line(self):
+        from gatedtrain_pack_text_gsm8k.generate_vllm import MC4_SENTINEL
+        rows = _line("fine 1+1", "#### 2") + _line(MC4_SENTINEL + "\nwhat?", "#### 3")
+        out = self.tmp / "out.jsonl"
+        summary = convert(self.src(rows), out)
+        self.assertEqual([r["line"] for r in summary["refused"]], [2])
+        self.assertFalse(out.exists())
+
     def test_existing_dst_refused(self):
         dst = self.tmp / "out.jsonl"
         dst.write_text("keep")

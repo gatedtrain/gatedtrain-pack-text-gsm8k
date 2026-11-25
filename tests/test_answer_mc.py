@@ -10,19 +10,27 @@ class McLetterTests(unittest.TestCase):
         table = [
             ("B", "B", 1.0),
             ("  C \n", "C", 1.0),
-            ("<answer>B</answer>", "B", 1.0),
-            ("<answer>B</answer>", "A", 0.0),
-            ("I think A, but on reflection the answer is C", "C", 1.0),   # last letter wins
-            ("I think A, but on reflection the answer is C", "A", 0.0),
-            ("A car travels 3 m. <answer>D</answer>", "D", 1.0),          # tag beats stray capital A
-            ("<answer>B</answer> and then A", "B", 1.0),                    # a tag beats later prose
             ("(B)", "B", 1.0),
             ("B.", "B", 1.0),
+            ("B)", "B", 1.0),
+            ("<answer>B</answer>", "B", 1.0),
+            ("<answer>B</answer>", "A", 0.0),
+            ("<answer> D </answer>", "D", 1.0),
+            ("A car travels 3 m. <answer>D</answer>", "D", 1.0),          # a tag beats prose
+            ("<answer>B</answer> and then A", "B", 1.0),                    # a tag beats later prose
+            ("<answer>A</answer> then <answer>C</answer>", "C", 1.0),       # the last tag wins
+            ("<answer>B or C</answer>", "B", 0.0),                          # malformed tag: no fallthrough
+            ("<answer>B or C</answer>", "C", 0.0),
+            ("<answer>X</answer> D", "D", 0.0),
+            ("<answer>B", "B", 0.0),                                        # unclosed tag
+            ("<answer></answer>", "A", 0.0),
+            ("I think A, but on reflection the answer is C", "C", 0.0),     # prose letters no longer count
+            ("The answer is B", "B", 0.0),
             ("no letter here", "A", 0.0),
             ("", "A", 0.0),
-            ("Because", "B", 0.0),                                          # not standalone
+            ("Because", "B", 0.0),
             ("E", "A", 0.0),                                                # outside A-D
-            ("Ｂ", "B", 0.0),                                           # full-width B: ASCII only
+            ("\uff22", "B", 0.0),                                           # full-width B: ASCII only
             ("B", "b", 0.0),                                                # label must be A-D
             ("B", "", 0.0),
         ]

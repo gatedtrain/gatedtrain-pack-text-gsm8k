@@ -89,6 +89,8 @@ SCORERS = {SCORER: {
 # Default regression sets (design 5.6, owner decision 8): pointers only. The pack ships no data and fetches none; the
 # owner downloads the source, runs the converter and records the sha256 (see `regression.py`). Everything below about
 # the source (licence, size) is from the author's memory and NOT verified: verify it before relying on it.
+# Known limit: a public default set's sealed rows are public, so a model may have seen them in pre-training; such
+# contamination can mask forgetting. Prefer the owner's own data as R (`--regression-data`) where there is any.
 REGRESSION_SETS: list[dict[str, Any]] = [{
     "name": "mmlu-test-mc4",
     "source_pointer": "https://huggingface.co/datasets/cais/mmlu (config 'all', split 'test'), exported to JSONL",
@@ -96,6 +98,8 @@ REGRESSION_SETS: list[dict[str, Any]] = [{
     "archive_sha256_status": "owner-to-record",
     "converter": "gatedtrain-pack-text-gsm8k-regression",
     "scorer": MC_SCORER,
+    "scorer_params": {},
+    "margin": regression.DEFAULT_MARGIN,          # d_R the pointer proposes; the person confirms it
     "licence": "MIT (unverified: the owner must check the dataset card before use)",
     "min_rows": regression.MIN_ROWS,
 }]

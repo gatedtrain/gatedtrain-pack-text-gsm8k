@@ -14,6 +14,7 @@ from typing import Any
 from gatedtrain.errors import Problem, Refused
 
 from .answer import normalise
+from .generate_vllm import MC4_SENTINEL
 
 MARKER = "####"
 
@@ -33,6 +34,8 @@ def _parse(line: str) -> tuple[str, str] | str:
         return "not valid JSON"
     if not isinstance(row, dict) or not isinstance(row.get("question"), str) or not isinstance(row.get("answer"), str):
         return "not an object with string 'question' and 'answer'"
+    if row["question"].startswith(MC4_SENTINEL):
+        return "the question starts with the multiple-choice marker line of the regression sets"
     label = _label(row["answer"])
     if label is None:
         return "the answer does not end with a '#### <number>' line"

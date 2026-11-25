@@ -49,6 +49,11 @@ class PromptTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(gen.build_prompt(text), gen.PROMPT.format(text))
 
+    def test_non_string_items_keep_the_base_behaviour(self):
+        for value in (7, None, ["x"], {"q": 1}):
+            with self.subTest(value=value):
+                self.assertEqual(gen.build_prompt(value), gen.PROMPT.format(value))
+
     def test_sentinel_is_one_ascii_line(self):
         self.assertTrue(gen.MC4_SENTINEL.isascii())
         self.assertNotIn("\n", gen.MC4_SENTINEL)

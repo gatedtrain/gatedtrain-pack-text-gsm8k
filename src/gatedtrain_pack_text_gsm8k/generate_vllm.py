@@ -58,7 +58,7 @@ def build_prompt(text: str) -> str:
     """The user message for one item: the letter prompt (sentinel line removed) for a multiple-choice item, else the
     math prompt, byte-identical to the 0.1.0 generator."""
     head = MC4_SENTINEL + "\n"
-    if text.startswith(head):
+    if isinstance(text, str) and text.startswith(head):
         return MC_PROMPT.format(text[len(head):])
     return PROMPT.format(text)
 

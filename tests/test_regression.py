@@ -105,13 +105,56 @@ class ConvertTests(unittest.TestCase):
         summary = regression.convert(self.src, self.dst)
         self.assertEqual([r["line"] for r in summary["refused"]], [2])
 
-    def test_dedup_is_by_question_hash(self):
+    def test_dedup_is_by_rendered_input_hash(self):
         a = mmlu_row(0)
-        b = {**mmlu_row(0), "choices": ["w", "x", "y", "z"]}      # same question text, other choices, same label
-        self.assertEqual(regression.question_hash(a["question"]),
-                         hashlib.sha256(a["question"].encode("utf-8")).hexdigest())
-        self.write([a, b] + [mmlu_row(i) for i in range(1, regression.MIN_ROWS)])
-        self.assertEqual(regression.convert(self.src, self.dst)["duplicates"], 1)
+        same_stem = {**mmlu_row(0), "choices": ["w", "x", "y", "z"], "answer": 2}
+        rendered = regression._parse(json.dumps(a))[1]
+        self.assertEqual(regression.input_hash(rendered), hashlib.sha256(rendered.encode("utf-8")).hexdigest())
+        self.write([a, same_stem, a] + [mmlu_row(i) for i in range(1, regression.MIN_ROWS)])
+        summary = regression.convert(self.src, self.dst)
+        self.assertEqual((summary["rows"], summary["duplicates"]), (regression.MIN_ROWS + 1, 1))   # two rows for one stem
+
+    def test_same_rendered_input_with_two_labels_is_refused_by_line(self):
+        self.write([mmlu_row(0, 0), mmlu_row(0, 1)])
+        summary = regression.convert(self.src, self.dst)
+        self.assertEqual([r["line"] for r in summary["refused"]], [2])
+        self.assertNotIn("c0a", json.dumps(summary))
+
+    def test_refused_list_is_capped_but_counted(self):
+        self.write(None, raw="not json\n" * (regression.MAX_REFUSED_SHOWN + 25))
+        summary = regression.convert(self.src, self.dst)
+        self.assertEqual(len(summary["refused"]), regression.MAX_REFUSED_SHOWN)
+        self.assertEqual(summary["refused_total"], regression.MAX_REFUSED_SHOWN + 25)
+        self.assertEqual(summary["refused"][-1]["line"], regression.MAX_REFUSED_SHOWN)
+        self.assertFalse(self.dst.exists())
+
+    def test_oversized_source_refused_before_reading(self):
+        self.write([mmlu_row(0)])
+        old = regression.MAX_SOURCE_BYTES
+        regression.MAX_SOURCE_BYTES = 10
+        self.addCleanup(setattr, regression, "MAX_SOURCE_BYTES", old)
+        with self.assertRaises(Refused) as ctx:
+            regression.convert(self.src, self.dst)
+        self.assertIn("larger", str(ctx.exception))
+
+    def test_output_follows_umask_and_leaves_no_temp_file(self):
+        import os, stat
+        self.write([mmlu_row(i) for i in range(regression.MIN_ROWS)])
+        old = os.umask(0o077)
+        try:
+            regression.convert(self.src, self.dst)
+        finally:
+            os.umask(old)
+        self.assertEqual(stat.S_IMODE(self.dst.stat().st_mode), 0o600)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["dst.jsonl", "src.jsonl"])
+
+    def test_crash_while_writing_leaves_no_destination(self):
+        from unittest import mock
+        self.write([mmlu_row(i) for i in range(regression.MIN_ROWS)])
+        with mock.patch.object(regression.os, "fsync", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                regression.convert(self.src, self.dst)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["src.jsonl"])
 
     def test_existing_dst_refused_and_empty_src_refused(self):
         self.dst.write_text("x", encoding="utf-8")
@@ -164,6 +207,9 @@ class PointerTests(unittest.TestCase):
                 self.assertTrue(entry["licence"].strip())
                 self.assertGreaterEqual(entry["min_rows"], 3190)
                 self.assertEqual(entry["min_rows"], regression.MIN_ROWS)
+                self.assertEqual(entry["scorer_params"], {})
+                self.assertEqual(entry["margin"], regression.DEFAULT_MARGIN)
+                self.assertEqual(regression.DEFAULT_MARGIN, 0.05)
                 self.assertIn(entry["scorer"], scenario.SCORERS)
                 self.assertEqual(entry["converter"], "gatedtrain-pack-text-gsm8k-regression")
                 # a hash is never invented: either absent and flagged for the owner, or a real sha256 marked recorded

@@ -11,6 +11,8 @@
 #
 # Order: find_weaknesses needs the GPU, so gatedtrain counts it as a training stage and it runs after preregister.
 # smoke runs the LoRA smoke profile (MM-38 on the LoRA path, which update_lora requires); update_lora runs lora_full.
+# replay: when it is wired, multiple-choice regression rows (inputs that start with the `[gatedtrain-mc4]` line) must
+# be filtered out or given their own prompt and reward: the training prompt and reward here are the math ones.
 # replay: milestone 1 feeds build_targeted_train_set the empty replay record (empty_replay); replay from the
 # regression sets' released rows is not wired yet.
 # The report stage of an enrolled round project gets the keeper's signed round result; the keeper runs the round's

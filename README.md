@@ -362,7 +362,7 @@ What the owner does:
 1. Download the source named by the pointer and export it to JSONL (`question`, `choices` with four strings, `answer` as
    0-3 or A-D; the ARC form `choices.text/label` and `answerKey` is accepted too).
 2. Run `gatedtrain-pack-text-gsm8k-regression --src mmlu-test.jsonl --dst regression.jsonl`. It refuses by line number
-   (never row content), drops duplicate questions (by the sha256 of the question) and counts them, and refuses fewer
+   (never row content), drops duplicates (by the sha256 of the rendered question and choices) and counts them, and refuses fewer
    than 3,190 distinct rows with the count and the fix. It prints the sha256 of the source: **record it**. The pointer's
    `archive_sha256` is `None` with status `owner-to-record` because the author has no network and never invents a
    hash; pass the recorded hash as `--expect-sha256` afterwards, and a different file is refused. Without it the
@@ -379,9 +379,21 @@ model sees, and every other item gets the math prompt, byte for byte as in 0.1.0
 the keeper runs one generator per model and has no per-set prompt. The proper fix is a per-set prompt in the
 registration; that is an owner / gatedtrain item for a later version, and this marker is to be replaced then.
 
-Release note for 0.2.0: `generate_vllm.py` changed (the sentinel branch), so its hash differs from 0.1.0 and
-registrations made with the 0.1.0 generator hash differ. Nothing in the pack pins that hash in code (it is computed from the
-file), the 0.1.0 math prompts are unchanged, and a test records their hash.
+Known limits: a public default set's sealed rows are public, so a model may have seen them in pre-training, and
+that contamination can mask forgetting; prefer the owner's own data as the regression set where there is any. When
+replay from regression sets is wired, multiple-choice rows must be filtered out or given their own prompt and reward
+(the training prompt and reward are the math ones). Scoring: `mc_letter` reads the content of the last
+`<answer>X</answer>` tag; a tag with any other content (`<answer>B or C</answer>`) or an unclosed tag scores 0 and prose
+letters are never consulted; with no tag, only a response that is a lone letter (`B`, `(B)`, `B.`, `B)`) counts. The
+converter's de-duplication key is the sha256 of the rendered input (question and choices); the same stem with other
+choices is a separate row. It reads a source of at most 256 MiB, lists at most 100 refused lines (the total is
+given) and writes its output through a temporary file, with the owner's umask.
+
+Release note for the next release: `generate_vllm.py` changed (the sentinel branch), so the generator hash differs from
+the 0.1.0 and the 0.2.0 generators. Registrations made with another generator hash differ. The public text pack 0.2.0
+(greedy decoding by default) has a different `generate_vllm.py`; this branch is to be rebased onto it. Nothing in the
+pack pins the hash in code (it is computed from the file), the 0.1.0 math prompts are unchanged, and a test records
+their hash.
 
 ## What the keeper checks and what is cooperative
 
