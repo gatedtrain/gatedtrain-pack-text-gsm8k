@@ -390,8 +390,9 @@ runs after `preregister`.
 - **Decoding.** Every round deploys the pack's default greedy decoding (see [Decoding](#decoding)): `use_chain_head`
   takes no `decoding` param, and the keeper refuses a round whose sampler or seeds differ from the campaign's first
   round. `find_weaknesses` generates the dev answers with the same sampler and one seed (unused by greedy decoding),
-  one request at a time: about 11 minutes for 500 dev rows at the probe's pace, estimated at 0.2 GPU hours, limit 30
-  minutes.
+  one request at a time: about 11 minutes for 500 dev rows at the probe's pace, estimated at 0.2 GPU hours, limit 20
+  minutes (the keeper's own limit for one generator container, about 1.8 times the probe's pace; a dev job that runs
+  out spends no alpha and is run again).
 - **Smoke on the LoRA path.** `smoke` runs `lora_smoke`, so MM-38 judges the LoRA run; `update_lora` requires a smoke
   PASS of `lora_smoke` (and `gsm8k_train` one of the full-parameter `smoke`).
 - **Replay.** `build_targeted_train_set` gets the empty replay record of `empty_replay`: replay from the regression

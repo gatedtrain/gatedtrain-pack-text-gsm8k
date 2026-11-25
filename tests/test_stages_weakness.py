@@ -15,13 +15,17 @@ import sys
 import unittest
 from pathlib import Path
 
-from gatedtrain.ainative.trust_stages import SCHEMA_MODEL_REF, SCHEMA_TRAIN_PART
+from gatedtrain.ainative.backend import LocalBackend
+from gatedtrain.ainative.machine import backends
+from gatedtrain.ainative.project import create_project
+from gatedtrain.ainative.stage import StageContext
+from gatedtrain.ainative.trust_stages import SCHEMA_MODEL_REF, SCHEMA_TRAIN_PART, IntakeSeal
 from gatedtrain.canonical import canonical_json, sha256_bytes
 from gatedtrain.errors import Refused
 
-from gatedtrain_pack_text_gsm8k import stages, weakness
+from gatedtrain_pack_text_gsm8k import job, scenario, stages, weakness
 from gatedtrain_pack_text_gsm8k.stages import FindWeaknesses, SplitDev
-from test_stages import IMAGE, SAMPLER, _Layout
+from test_stages import CLOCK, IMAGE, SAMPLER, _Layout
 
 FAKE_VLLM = Path(__file__).resolve().parent / "fakevllm"
 DATA_DIGEST = "sha256:" + "ab" * 32
@@ -120,7 +124,11 @@ class DeclarationTests(unittest.TestCase):
         seconds_per_item = (17 * 60 + 42) / (2 * 399)
         need_s = stages.DEV_CAP * seconds_per_item
         self.assertGreaterEqual(stages.DEV_GPU_HOURS * 3600, need_s)
-        self.assertGreaterEqual(stages.DEV_TIME_LIMIT_S, 2 * need_s)          # at least twice the probe's pace
+        # The plan's batch limit, the keeper's own generator limit for one container (scenario.TIME_LIMIT_S), with
+        # room for 1.75 times the probe's pace (a dev job that runs out spends no alpha; it is run again).
+        self.assertEqual(stages.DEV_TIME_LIMIT_S, scenario.TIME_LIMIT_S)
+        self.assertEqual(stages.DEV_TIME_LIMIT_S, 1200)
+        self.assertGreaterEqual(stages.DEV_TIME_LIMIT_S, 1.75 * need_s)
         self.assertEqual(stages.SAMPLER, stages.DECODINGS["greedy"][0])
 
 
@@ -178,6 +186,13 @@ class FindWeaknessesTests(WeaknessLayout):
         for m in spec.mounts:
             self.assertEqual(m.read_only, m.container != "/out", m)
         by_container = {m.container: Path(m.host) for m in spec.mounts}
+        # exactly the runtime and interpreter trees, the three input files, the model and /out
+        self.assertEqual(set(by_container), {str(self.runtime), str(self.python), "/inputs/items.jsonl",
+                                             "/inputs/sampler.json", "/inputs/generate_vllm.py", "/inputs/model",
+                                             "/out"})
+        self.assertEqual(len(spec.mounts), len(by_container))
+        self.assertEqual([p for p, _ in spec.tmpfs], ["/tmp"])
+        self.assertEqual(dict(spec.env), job.ENV)
         self.assertEqual(json.loads(by_container["/inputs/sampler.json"].read_text()),
                          {"sampler": SAMPLER, "seeds": [stages.DEV_SEED]})
         self.assertEqual(SAMPLER["decoding"], "greedy")
@@ -190,6 +205,9 @@ class FindWeaknessesTests(WeaknessLayout):
         self.assertEqual(by_container["/inputs/generate_vllm.py"].read_bytes(),
                          (Path(stages.__file__).parent / "generate_vllm.py").read_bytes())
         [job_id] = self.job_ids()
+        recorded = self.backend._record(job_id)["job"]
+        self.assertEqual((recorded["time_limit_s"], recorded["gpu_hours_est"], recorded["network"]),
+                         (stages.DEV_TIME_LIMIT_S, stages.DEV_GPU_HOURS, "none"))
         arts = self.backend.artifacts(job_id)
         self.assertEqual([f["path"] for f in arts["files"]], ["predictions.jsonl"])
         lines = (Path(arts["output_dir"]) / "predictions.jsonl").read_text().split("\n")[:-1]
@@ -228,14 +246,47 @@ class FindWeaknessesTests(WeaknessLayout):
         self.assertEqual(FindWeaknesses().check(ctx, out), [])
 
     def test_no_sealed_input_in_any_output(self):
-        """The stages see only the released rows; no input outside them appears in any project file, the backend's
-        output root, the host work directory or a job log."""
-        released = rows_for(400)
-        sealed = rows_for(200, start=400, prefix="SEALED")
-        ctx, out, split = self.weaknesses(released)
-        pattern = re.compile("|".join(re.escape(r["input"]) for r in sealed))
-        files = [p for d in (self.proj.root, self.out_root, self.work) for p in d.rglob("*") if p.is_file()]
+        """A project whose data the real `intake_seal` (in process) splits into sealed and released rows: the dev
+        split and the error analysis run on its train part, and no sealed input, nor the intake's hash of one, appears
+        in the dev set, the training rows, the failure report, any other project file outside the in-process seal
+        store, the backend's output root, the host work directory or the job's log. The seal store itself holds them,
+        which shows that the scan finds what it looks for."""
+        rows = rows_for(600)
+        data = self.tmp / "intake.jsonl"
+        data.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+        self.proj = create_project(self.tmp / "sealed-proj", goal="g", data=data, pipeline="p.yaml",
+                                   budget={"gpu_hours": 10.0, "llm_usd": 0})
+        self.backend = LocalBackend(self.proj, self.rt, host=self.cfg, sleep=lambda s: None, clock=lambda: CLOCK)
+        _, _, base = self.base()                      # first: it writes a stand-in train part the intake replaces
+        trust, ledger = backends(self.proj)
+        intake = IntakeSeal().run(StageContext(self.proj, {}, {}, trust, ledger, stage="intake_seal"),
+                                  {"accept_inconclusive": True})
+        released = self.proj.read_artifact(intake["train_part"])["rows"]
+        sealed = [r for r in rows if r["input"] not in {x["input"] for x in released}]
+        self.assertGreater(len(sealed), 100)
+        self.labels.update({r["input"]: r["label"] for r in rows})
+        sctx = self.ctx("split_dev", {"train_part": intake["train_part"]})
+        split = SplitDev().run(sctx, {})
+        ctx = self.ctx("find_weaknesses", {"base": base["base"], "dev_set": split["dev_set"]}, self.params, gpu=True)
+        out = FindWeaknesses().run(ctx, {})
+
+        sealed_inputs = {r["input"] for r in sealed}
+        sealed_hashes = {sha256_bytes(canonical_json(r["input"])) for r in sealed}
+        dev, rest = (self.proj.read_artifact(split[k])["rows"] for k in ("dev_set", "train_rest"))
+        self.assertEqual(len(dev) + len(rest), len(released))
+        for what, got in (("dev_set", dev), ("train_rest", rest)):
+            self.assertFalse({r["input"] for r in got} & sealed_inputs, what)
+            self.assertFalse({sha256_bytes(canonical_json(r["input"])) for r in got} & sealed_hashes, what)
+        report = json.dumps(self.proj.read_artifact(out["failure_report"]))
+        self.assertFalse([h for h in sealed_hashes if h.removeprefix("sha256:") in report])
+
+        pattern = re.compile("|".join(re.escape(r["input"]) for r in sorted(sealed, key=lambda r: -len(r["input"]))))
+        store = self.proj.root / "trust" / "sealed"
+        self.assertTrue(any(pattern.search(p.read_text(encoding="utf-8")) for p in store.iterdir()))
+        files = [p for d in (self.proj.root, self.out_root, self.work) for p in d.rglob("*")
+                 if p.is_file() and store not in p.parents]
         self.assertTrue(any(p.name == "predictions.jsonl" for p in files))
+        self.assertTrue(any(p.name == "items.jsonl" for p in files))
         for path in files:
             text = path.read_text(encoding="utf-8", errors="replace")
             hit = pattern.search(text)

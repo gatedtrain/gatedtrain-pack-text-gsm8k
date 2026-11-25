@@ -88,6 +88,11 @@ class AdapterRowTests(unittest.TestCase):
         self.assertIn(adapter.RUNTIME, row["input_roots"])
         self.assertEqual(row["interpreter"], f"{adapter.RUNTIME}/.venv/bin/python")
         self.assertIs(registry.adapter(adapter.NAME).binds_spec, False)
+        # descriptive: a LoRA job (gsm8k_update_lora) also writes the merged full weights and the adapter
+        self.assertEqual(row["outputs"],
+                         ("checkpoint-<step>/ HF directories", "trainer_state.json", "samples.jsonl", "memory.jsonl",
+                          "merged/ (LoRA jobs: the adapter merged into full weights)",
+                          "adapter/ (LoRA jobs: the adapter, kept for audit)"))
 
     def test_output_root_is_an_input_root(self):
         cfg = launch.adapter_config(launch.HostConfig(host_work="/srv/gatedtrain/work",
@@ -123,7 +128,8 @@ class RuntimeFilesTests(unittest.TestCase):
         blocks = marked_blocks(lines)
         self.assertEqual(len(blocks), 1)
         (b, e), = blocks
-        self.assertIn('    "peft==0.21.2",', lines[b:e])
+        code = [line for line in lines[b + 1:e] if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(code, ['    "peft==0.21.2",'])        # the block's only non-comment line is the pin
         self.assertEqual("\n".join(lines[:b] + lines[e + 1:]).encode("utf-8"),
                          (Path(recipe) / "runtime" / "pyproject.toml").read_bytes())
 

@@ -51,7 +51,9 @@ ENV_PATHS = ("FLASHINFER_WORKSPACE_BASE", "HF_HOME", "HOME", "TORCHINDUCTOR_CACH
 TRAINER_ROWS: dict[str, dict[str, Any]] = {NAME: {
     "uses": (TRAINER_ID,),
     "pins": ("trl", "vllm"),
-    "outputs": ("checkpoint-<step>/ HF directories", "trainer_state.json", "samples.jsonl", "memory.jsonl"),
+    "outputs": ("checkpoint-<step>/ HF directories", "trainer_state.json", "samples.jsonl", "memory.jsonl",
+                "merged/ (LoRA jobs: the adapter merged into full weights)",
+                "adapter/ (LoRA jobs: the adapter, kept for audit)"),
     "components": HF_LLM_COMPONENTS,
     "consumption": {"target": "stage", "fallback": None},
     "gpu_h_estimate": GPU_H_ESTIMATE["full"],           # the full profile (job.PROFILES)

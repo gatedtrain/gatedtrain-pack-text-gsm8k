@@ -1,4 +1,4 @@
-"""The LoRA merge formula: the reference the pack holds the trainer's merge to (design 5.3, 5.7).
+"""The LoRA merge formula: the formula peft's merge computes under LORA_FIXED (design 5.3, 5.7).
 
 The LoRA update stage (`stages.UpdateLora`) trains an adapter with TRL and peft and merges it into the start weights
 inside the training job, with peft's `merge_and_unload` (`train_grpo.py` `save_lora_outputs`); the job hands off the
@@ -14,7 +14,8 @@ is `transpose(B @ A, fan_in_fan_out) * scaling` (`get_delta_weight`, layer.py:10
 unless `use_rslora` (layer.py:278-281). The training script sets `use_rslora=False` and `fan_in_fan_out=False`
 (`train_grpo.py` `LORA_FIXED`), which makes peft's merge this formula. peft computes it in torch in the model's dtype
 (float32 here), so the two agree up to rounding: a one-off CPU run of `save_lora_outputs` on a tiny random Qwen3 with
-the pinned transformers and peft agreed to 6e-8. The pack's tests check the formula only (no torch in them).
+the pinned transformers and peft agreed to 6e-8. Nothing checks a job's merge against this formula at run time: the
+pack's tests check the formula only (no torch in them), and the job's merged weights are what peft wrote.
 """
 
 from __future__ import annotations

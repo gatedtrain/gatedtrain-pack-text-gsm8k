@@ -89,10 +89,13 @@ MIN_SUPPORT = 20                        # weakness.select_targets defaults (desi
 TARGETS_K = 2
 # The dev generation runs the deployment sampler (SAMPLER, greedy by default), which 0.2.0's generator decodes one
 # request at a time (max_num_seqs 1). The 0.2.0 probe (README "Decoding") took 17 min 42 s for two passes over 399
-# items, about 1.33 s per item, so DEV_CAP items take about 11 min: 0.2 GPU hours covers it, and the time limit leaves
-# more than twice that pace for slower models or GPUs.
+# items, about 1.33 s per item, so DEV_CAP items take about 11 min: 0.2 GPU hours covers it. The time limit is the
+# plan's batch limit, the keeper's own limit for one generator container (scenario.TIME_LIMIT_S, a test ties the two;
+# not imported, so that loading the stages does not depend on the eval-python setting scenario reads): about 1.8
+# times the probe's pace. A dev job that runs out is a failed job that spends no alpha and is run again; a model or
+# GPU much slower than the probe's needs a new probe before the campaign.
 DEV_GPU_HOURS = 0.2
-DEV_TIME_LIMIT_S = 1800
+DEV_TIME_LIMIT_S = 1200
 DEV_INPUTS_DIR = "dev-inputs"
 CODE_FILES = ("generate_vllm.py", "answer.py", "groups.py", "weakness.py")
 # The targeted training set (TXT-7).
