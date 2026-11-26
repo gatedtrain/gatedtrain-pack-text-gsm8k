@@ -479,10 +479,13 @@ class UpdateLoraTests(LoraLayout):
         before = set(self.job_ids())
         rec = json.loads((self.proj.root / "jobs" / self.job_ids()[-1] / "job.json").read_text())
         self.assertNotIn("TORCH_CUDA_ARCH_LIST", rec["job"]["env"])
-        self.update(inputs, {"cuda_arch": "9.0"})
+        self.assertEqual(dict(self.rt.runs[-1].env), job.ENV)              # the container's whole environment
+        self.update(inputs, {"cuda_arch": "9.0 9.0a"})
         [other] = [j for j in self.job_ids() if j not in before]
         rec = json.loads((self.proj.root / "jobs" / other / "job.json").read_text())
-        self.assertIn("TORCH_CUDA_ARCH_LIST", rec["job"]["env"])
+        self.assertIn("TORCH_CUDA_ARCH_LIST", rec["job"]["env"])          # the record keeps names only
+        self.assertIn("--lora-rank", self.rt.runs[-1].argv)
+        self.assertEqual(dict(self.rt.runs[-1].env), {**job.ENV, "TORCH_CUDA_ARCH_LIST": "9.0 9.0a"})
 
     def test_base_changed_refused(self):
         inputs = self.ready()
