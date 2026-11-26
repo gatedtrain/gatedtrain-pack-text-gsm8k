@@ -15,8 +15,20 @@ GATEDTRAIN_PIN = "gatedtrain>=0.8,<0.9"
 GATEDTRAIN_TAG, GATEDTRAIN_TESTED = "v0.8.0", "gatedtrain==0.8.0"
 
 
+# The release notes of the sampled round decoding live under a heading that names the work, not a version, so that a
+# merge with another release's notes renames only the version heading.
+SAMPLED_NOTES = "Sampled campaign decoding"
+
+
 def flat_readme() -> str:
     return " ".join((REPO / "README.md").read_text(encoding="utf-8").split())
+
+
+def section(title: str) -> str:
+    """The flattened README section under `## <title>`, up to the next `## ` heading."""
+    flat = flat_readme()
+    text = flat[flat.index(f"## {title} "):]
+    return text[:text.index("## ", 3)]
 
 
 class ReleaseTests(unittest.TestCase):
@@ -74,9 +86,7 @@ class ReleaseTests(unittest.TestCase):
         # margin, 277 (G3's sets) do not
         self.assertLess(2 * 200 * 1.8 + startup, scenario.TIME_LIMIT_S / 1.3)
         self.assertGreater(2 * 277 * 1.8 + startup, scenario.TIME_LIMIT_S / 1.3)
-        flat = flat_readme()
-        notes = flat[flat.index(f"## Changes in {VERSION}"):]
-        notes = notes[:notes.index("## ", 3)]
+        notes = section(SAMPLED_NOTES)
         for words in ("1,200 s", "AN-25", "sampled decoding", "temperature 0.7", "four seeds", "0.0274 s", "1,595",
                       "about 175 s", "about 194 s", "200 items", "extrapolated", "expected score",
                       "not bitwise reproducible", "AN-26", "about 1,217 s", "wrong", "about 1.8 s",
@@ -96,12 +106,41 @@ class ReleaseTests(unittest.TestCase):
     def test_dev_group_ranking_is_a_known_limit(self):
         """G2 findings A1 and A2 on the target selection: the deficit (dev mean minus the Wilson lower bound) ranks a
         small group above a weaker large one, and ties go by key order. Recorded as known limits, not changed."""
-        flat = flat_readme()
-        notes = flat[flat.index(f"## Changes in {VERSION}"):]
-        notes = notes[:notes.index("## ", 3)]
+        notes = section(SAMPLED_NOTES)
         for words in ("Wilson lower bound", "smaller groups", "ties", "key order", "not changed"):
             with self.subTest(words=words):
                 self.assertIn(words, notes)
+
+    def test_sampled_notes_name_the_work_not_a_version(self):
+        """The sampled work's notes: what is new, the GPU hours per round consistent with the stage budgets (marked
+        measured and derived), and its anchor in the round pipeline's header and the Campaign rounds section."""
+        from gatedtrain_pack_text_gsm8k import stages
+        notes = section(SAMPLED_NOTES)
+        for words in ("ROUND_DECODING", "gatedtrain-pack-text-gsm8k-deployment", "--deployment"):
+            self.assertIn(words, notes)
+        self.assertNotIn(VERSION, SAMPLED_NOTES)
+        # per round: S and R candidate arms (derived: 2 x (1,595 x 4 x 0.0274 s + 19 s)), the dev job's stage budget,
+        # the LoRA smoke and update measured in G3
+        arms = 2 * (1595 * len(stages.ROUND_SEEDS) * stages.DEV_SAMPLED_S_PER_GENERATION + 19) / 3600
+        self.assertEqual(round(arms, 2), 0.11)
+        self.assertEqual(round(0.11 + stages.DEV_GPU_HOURS + 0.07 + 0.56, 2), 0.80)
+        for words in ("0.73", "start-up", "0.11 + 0.06 + 0.07 + 0.56", "about 0.80", "DEV_GPU_HOURS", "measured in G3",
+                      "derived"):
+            with self.subTest(gpu=words):
+                self.assertIn(words, notes)
+        anchor = "#sampled-campaign-decoding"
+        self.assertIn(anchor, (REPO / "README.md").read_text(encoding="utf-8"))
+        header = (REPO / "src" / "gatedtrain_pack_text_gsm8k" / "campaign-round.yaml").read_text()
+        self.assertIn(SAMPLED_NOTES, " ".join(header.split()))
+
+    def test_campaign_rounds_readme_on_deployment_and_verify(self):
+        """Campaign rounds: without --deployment the keeper pins whatever round 1's first granted attempt registers
+        and the stage cannot check it; `campaign verify` exits 1 with a same-user keeper by design."""
+        rounds = section("Campaign rounds")
+        for words in ("first granted attempt", "cannot check", "always create the campaign with `--deployment`",
+                      "`campaign verify` exits 1", "same-user keeper", "by design", "problems"):
+            with self.subTest(words=words):
+                self.assertIn(words, rounds)
 
     def test_converter_min_rows_is_the_plan_at_margin_0_05(self):
         """MIN_ROWS is the regression plan's row count at the default margin 0.05 (gatedtrain's own sizing); its
@@ -126,7 +165,7 @@ class ReleaseTests(unittest.TestCase):
                 "gatedtrain 0.8", "campaign-round.yaml", "gsm8k_split_dev", "gsm8k_find_weaknesses",
                 "gsm8k_build_targeted_train_set", "gsm8k_update_lora", "gsm8k_use_chain_head", "gsm8k_empty_replay",
                 "lora_smoke", "REGRESSION_SETS", "gatedtrain-pack-text-gsm8k-regression", "mc_letter",
-                "[gatedtrain-mc4]", "ROUND_DECODING", "gatedtrain-pack-text-gsm8k-deployment",
+                "[gatedtrain-mc4]",
                 # what changes for an existing user
                 "generator hash differs from the 0.1.0 and the 0.2.0 generators", "peft", "rebuild",
                 "--start-model", "exactly the six deployable files",

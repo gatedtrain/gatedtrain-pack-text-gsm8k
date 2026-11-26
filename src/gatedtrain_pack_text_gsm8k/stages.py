@@ -611,7 +611,8 @@ def campaign_confirmation(campaign: Any) -> dict | None:
     """The record of the campaign's signed `campaign_confirmation` (the values the person confirmed, with the
     `deployment` when the campaign was created with one), from the campaign's `records.jsonl`, where `gatedtrain
     campaign confirm` keeps the keeper's envelope: verified against the key the campaign is bound to and naming the
-    campaign. None when the records hold no such envelope (lines that are not one are skipped). Read without following
+    campaign. None when the records hold no such envelope (lines that are not one are skipped, among them a line
+    nested too deep for the JSON parser). Read without following
     a link and only up to MAX_CAMPAIGN_RECORDS_BYTES (TXT-6 otherwise). An early check for the pack only: the keeper
     enforces the pinned deployment itself (AN-8)."""
     from gatedtrain.ainative import signing
@@ -636,7 +637,7 @@ def campaign_confirmation(campaign: Any) -> dict | None:
         try:
             env = json.loads(line)
             record = signing.verify(env, campaign.public, kind="campaign_confirmation")
-        except (ValueError, Refused):
+        except (ValueError, RecursionError, Refused):     # not JSON, nested too deep, not a valid envelope
             continue
         if record.get("campaign_id") == campaign.campaign_id:
             return record
@@ -789,8 +790,8 @@ class UseChainHead:
                     "pinned deployment at registration)")
         dep = record.get("deployment")
         if dep is None:
-            return (f"{mine} (the campaign was created without --deployment: round 1's registration pins it for "
-                    "every round)")
+            return (f"{mine} (the campaign was created without --deployment: the keeper pins what round 1's first "
+                    "granted attempt registers; this stage cannot check that pin)")
         sampler = dep.get("sampler") if isinstance(dep, dict) else None
         seeds = dep.get("eval_seeds") if isinstance(dep, dict) else None
         if sampler != ROUND_SAMPLER or seeds != ROUND_SEEDS:
@@ -800,7 +801,7 @@ class UseChainHead:
                           "a confirmed campaign keeps its decoding: create a new campaign with `gatedtrain campaign "
                           "create --deployment FILE`, FILE holding what `gatedtrain-pack-text-gsm8k-deployment` "
                           "prints, or run the rounds with the pack release the campaign was created for")
-        return f"{mine}, as the campaign's signed confirmation pins it"
+        return f"{mine}, as the campaign's records show; the keeper enforces the pin (AN-8)"
 
     def _resolve(self, ctx: StageContext) -> tuple[dict[str, str], dict[str, tuple[Path, int]], list[str], str]:
         """(the head `{name: sha256}`, the file holding each name's bytes and its hashed size, the sources used, the

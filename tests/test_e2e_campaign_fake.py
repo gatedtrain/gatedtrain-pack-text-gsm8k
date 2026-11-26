@@ -278,8 +278,8 @@ class CampaignEndToEndTest(unittest.TestCase):
             # no status by design (the agent sees only the accepted bit), so it exits 1
             self.cli("project", "run", str(proj), ref, *extra, expect=EXIT_NOT_PASS if ref == "gate" else EXIT_OK)
             if ref == "use_chain_head":
-                self.assertIn("sampled decoding (temperature 0.7, seeds 11, 12, 13, 14), as the campaign's signed "
-                              "confirmation pins it", json.dumps(plan["data"]))
+                self.assertIn("sampled decoding (temperature 0.7, seeds 11, 12, 13, 14), as the campaign's records "
+                              "show; the keeper enforces the pin (AN-8)", json.dumps(plan["data"]))
             if ref == "preregister":
                 self.assert_registered_sampled(proj, mutate=n == 1)
         base = self.read(proj, "stages/use_chain_head/base.json")

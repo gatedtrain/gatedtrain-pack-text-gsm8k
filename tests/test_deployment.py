@@ -13,7 +13,6 @@ from importlib import metadata
 from pathlib import Path
 
 from gatedtrain.canonical import canonical_json
-from gatedtrain.errors import Refused
 
 from gatedtrain_pack_text_gsm8k import deployment, stages
 
@@ -36,24 +35,21 @@ class DeploymentFileTests(unittest.TestCase):
         self.assertEqual(json.loads(text), {"sampler": stages.SAMPLED_SAMPLER, "eval_seeds": stages.SAMPLED_SEEDS})
 
     def test_output_passes_the_keepers_checks(self):
-        """What the person writes to a file is what gatedtrain's `campaign create --deployment` reads, and the
-        registration's deployment check and the keeper's open check accept it (a sampled deployment, valid without the
-        greedy allowance)."""
-        from gatedtrain import cli
-        from gatedtrain.ainative.keeper.state import KeeperState
-        from gatedtrain.registration import check_deployment
+        """What the person writes to a file is a deployment `{sampler, eval_seeds}` (gatedtrain's DEPLOYMENT_KEYS),
+        and the registration's public deployment check, which the keeper runs at campaign open, accepts it: sampled,
+        valid without the greedy allowance. The e2e passes the same file through `campaign create --deployment`."""
+        from gatedtrain.registration import DEPLOYMENT_KEYS, check_deployment
         _, text = self.printed([])
         path = self.tmp / "round-deployment.json"
         path.write_text(text, encoding="utf-8")
-        read = cli._campaign_deployment(str(path))
+        read = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(set(read), set(DEPLOYMENT_KEYS))
         self.assertEqual(read, stages.round_deployment())
         self.assertEqual(check_deployment(read, greedy_allowed=False), [])
-        self.assertEqual(KeeperState._campaign_deployment(read)["samples_per_item"], len(stages.SAMPLED_SEEDS))
+        self.assertEqual(check_deployment(read), [])
         # the mutation: a greedy sampler with four seeds is refused by the same check (REG-GREEDY)
         bad = {**read, "sampler": dict(stages.GREEDY_SAMPLER)}
         self.assertTrue(check_deployment(bad))
-        with self.assertRaises(Refused):
-            KeeperState._campaign_deployment(bad)
 
     def test_takes_no_arguments(self):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:

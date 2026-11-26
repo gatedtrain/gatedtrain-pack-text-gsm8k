@@ -378,7 +378,6 @@ class RoundDecodingTests(ChainLayout):
         (gatedtrain reads its absence as sampled), and the keeper's own deployment checks accept it as gatedtrain's
         `campaign create --deployment` and the campaign open check it."""
         from gatedtrain.ainative.keeper import texts
-        from gatedtrain.ainative.keeper.state import KeeperState
         from gatedtrain.registration import check_deployment
         self.assertEqual(stages.ROUND_DECODING, "sampled")
         self.assertEqual(stages.DECODINGS[stages.ROUND_DECODING], (stages.SAMPLED_SAMPLER, stages.SAMPLED_SEEDS))
@@ -390,9 +389,9 @@ class RoundDecodingTests(ChainLayout):
         self.assertEqual(stages.SAMPLED_SAMPLER["temperature"], 0.7)
         dep = stages.round_deployment()
         self.assertEqual(check_deployment(dep, greedy_allowed=False), [])
-        self.assertEqual(KeeperState._campaign_deployment(dep),
-                         {"sampler": V010_SAMPLER, "eval_seeds": V010_SEEDS, "samples_per_item": 4})
-        self.assertEqual([t for _, t in texts.decoding_tokens(KeeperState._campaign_deployment(dep))],
+        self.assertEqual(check_deployment(dep), [])                     # as the keeper checks it at campaign open
+        # the keeper pins it with the samples per item following from the seeds (the e2e reads the pinned form back)
+        self.assertEqual([t for _, t in texts.decoding_tokens({**dep, "samples_per_item": len(dep["eval_seeds"])})],
                          ["sampled decoding", "temperature 0.7", "4 samples per item"])
         # the use_chain_head deployment record is the same sampler and seeds
         ctx, out = self.use(self.start_files)
@@ -443,7 +442,8 @@ class RoundDecodingTests(ChainLayout):
         self.confirm(stages.DECODINGS["sampled"])
         prop = UseChainHead().plan(self.ctx(trust=FakeKeeper(self.start_files), planning=True))
         self.assertIn("sampled decoding", prop.summary)
-        self.assertIn("as the campaign's signed confirmation pins it", prop.summary)
+        self.assertIn("as the campaign's records show; the keeper enforces the pin (AN-8)", prop.summary)
+        self.assertNotIn("pins it", prop.summary)
         ctx, out = self.use(self.start_files)
         self.assertEqual(UseChainHead().check(ctx, out), [])
 
@@ -461,9 +461,23 @@ class RoundDecodingTests(ChainLayout):
         self.assertIn("no signed campaign confirmation", prop.summary)
         self.confirm(None)
         prop = UseChainHead().plan(self.ctx(trust=FakeKeeper(self.start_files), planning=True))
-        self.assertIn("round 1's registration pins", prop.summary)
+        self.assertIn("the keeper pins what round 1's first granted attempt registers; this stage cannot check "
+                      "that pin", prop.summary)
         ctx, out = self.use(self.start_files)
         self.assertEqual(UseChainHead().check(ctx, out), [])
+
+    def test_deeply_nested_record_line_is_skipped(self):
+        """A records line nested too deep for the JSON parser (RecursionError) is skipped like any other line that is
+        not a signed confirmation; the confirmation after it is still found."""
+        depth = 200_000
+        with open(self.croot / RECORDS, "ab") as f:
+            f.write(b'{"kind": "campaign_confirmation", "x": ' + b"[" * depth + b"]" * depth + b"}\n")
+        prop = UseChainHead().plan(self.ctx(trust=FakeKeeper(self.start_files), planning=True))
+        self.assertIn("no signed campaign confirmation", prop.summary)
+        self.confirm(stages.DECODINGS["greedy"])
+        with self.assertRaises(Refused) as cm:
+            UseChainHead().plan(self.ctx(trust=FakeKeeper(self.start_files), planning=True))
+        self.assertRule(cm, "TXT-6", "deployment")
 
     def test_campaign_records_read_is_bounded(self):
         """The records are read only up to MAX_CAMPAIGN_RECORDS_BYTES (over it: refused, never read in part), and
