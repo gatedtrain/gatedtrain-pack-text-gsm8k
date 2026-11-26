@@ -419,10 +419,13 @@ runs after `preregister`.
   the campaign's signed confirmation from the campaign's `records.jsonl` and refuses, before it copies anything, a
   confirmed deployment other than the round decoding; without `--deployment` the confirmation says the mode is not
   pinned until round 1, and round 1's registration pins the round decoding.
-- **Dev answers.** `find_weaknesses` generates the dev answers with the pack's default greedy sampler and one seed
-  (unused by greedy decoding), one request at a time: about 11 minutes for 500 dev rows at the probe's pace,
-  estimated at 0.2 GPU hours, limit 20 minutes (the keeper's own limit for one generator container, about 1.8 times
-  the probe's pace; a dev job that runs out spends no alpha and is run again).
+- **Dev answers.** `find_weaknesses` generates the dev answers with the round's sampler and the first of its seeds
+  (11), with vLLM's default batching, so the error analysis sees the decoder of the sealed tests; the failure report
+  records the decoding mode, the sampler and the seed. Measured in the G2 probe (base model, one 24 GB GPU): 0.0274 s
+  per sampled generation over 200 items and 49 s for the job to start; derived for 500 dev rows: about 63 s. It is
+  estimated at 0.06 GPU hours (three times that, for a trained model's longer answers and the pace's spread), limit 20
+  minutes (the keeper's own limit for one generator container; a dev job that runs out spends no alpha and is run
+  again). A sampled dev job through the backend is not yet measured.
 - **Smoke on the LoRA path.** `smoke` runs `lora_smoke`, so MM-38 judges the LoRA run; `update_lora` requires a smoke
   PASS of `lora_smoke` (and `gsm8k_train` one of the full-parameter `smoke`).
 - **Replay.** `build_targeted_train_set` gets the empty replay record of `empty_replay`: replay from the regression

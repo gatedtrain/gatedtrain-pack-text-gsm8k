@@ -95,17 +95,25 @@ SCHEMA_DEV_SET = "gatedtrain_pack_text_gsm8k.dev_set"
 SCHEMA_FAILURE_REPORT = "gatedtrain_pack_text_gsm8k.failure_report"
 DEV_PERCENT = 20                        # of the released training rows, rounded down
 DEV_CAP = 500
-DEV_SEED = EVAL_SEEDS[0]                # the one seed of the dev generation (recorded; greedy decoding ignores it)
+DEV_SEED = ROUND_SEEDS[0]               # the one seed of the dev generation: the first of the round's seeds
 MIN_SUPPORT = 20                        # weakness.select_targets defaults (design 5.8)
 TARGETS_K = 2
-# The dev generation runs the deployment sampler (SAMPLER, greedy by default), which 0.2.0's generator decodes one
-# request at a time (max_num_seqs 1). The 0.2.0 probe (README "Decoding") took 17 min 42 s for two passes over 399
-# items, about 1.33 s per item, so DEV_CAP items take about 11 min: 0.2 GPU hours covers it. The time limit is the
-# plan's batch limit, the keeper's own limit for one generator container (scenario.TIME_LIMIT_S, a test ties the two;
-# not imported, so that loading the stages does not depend on the eval-python setting scenario reads): about 1.8
-# times the probe's pace. A dev job that runs out is a failed job that spends no alpha and is run again; a model or
-# GPU much slower than the probe's needs a new probe before the campaign.
-DEV_GPU_HOURS = 0.2
+# The dev generation runs the round's sampler (ROUND_SAMPLER, sampled) with one seed, DEV_SEED, on the generator's
+# sampled path (vLLM's default batching, the seed passed with each request): the error analysis sees the decoder the
+# sealed tests use. Its GPU estimate, from the G2 probe (2026-11-25, base Qwen3-0.6B, one 24 GB GPU):
+# - measured: 0.0274 s per generation, the mean of four sampled passes over 200 items with the keeper's container
+#   flags (0.021-0.034 s per pass), and 49 s from the dev job's start to the engine being ready (the greedy dev job);
+# - derived: one pass over DEV_CAP items takes 49 + 500 x 0.0274, about 63 s (the pace extrapolated from 200 items);
+# - the estimate is DEV_GPU_MARGIN times that, rounded up to 0.01 h: a trained model answers longer (G3: a merged
+#   candidate ran about 1.4 to 1.5 times the base model's greedy pace) and the pace varies by item set and pass.
+# The time limit stays the plan's batch limit, the keeper's own limit for one generator container
+# (scenario.TIME_LIMIT_S, a test ties the two; not imported, so that loading the stages does not depend on the
+# eval-python setting scenario reads): about 19 times the derived time, so a reduction would gain nothing but a
+# failed job on a slow host. A dev job that runs out is a failed job that spends no alpha and is run again.
+DEV_SAMPLED_S_PER_GENERATION = 0.0274
+DEV_JOB_STARTUP_S = 49
+DEV_GPU_MARGIN = 3
+DEV_GPU_HOURS = math.ceil(DEV_GPU_MARGIN * (DEV_JOB_STARTUP_S + DEV_CAP * DEV_SAMPLED_S_PER_GENERATION) / 36) / 100
 DEV_TIME_LIMIT_S = 1200
 DEV_INPUTS_DIR = "dev-inputs"
 CODE_FILES = ("generate_vllm.py", "answer.py", "groups.py", "weakness.py")
@@ -1593,14 +1601,16 @@ def failure_analysis(dev_rows: list[dict], predictions: list[dict]) -> dict:
 
 class FindWeaknesses(_JobStage):
     """The dev-set error analysis (`signal` dev-errors): the pack's batch generator on the model `base` (the chain
-    head) over the dev set, one seed (`DEV_SEED`) with the pack's deployment sampler (SAMPLER: greedy decoding, which
-    the generator runs one request at a time and for which the seed is recorded but unused), as one GPU job of the
-    project's backend (the owner's rootless Docker, no network, job.py `generate_job`). The predictions are scored on
+    head) over the dev set, one seed (`DEV_SEED`, the first of the round's seeds) with the round's sampler
+    (ROUND_SAMPLER: ROUND_DECODING, sampled, which the generator runs with vLLM's default batching and the seed passed
+    with each request), as one GPU job of the project's backend (the owner's rootless Docker, no network, job.py
+    `generate_job`). A campaign round stage: a pipeline that deploys another decoding gets its dev answers under the
+    round decoding all the same. The predictions are scored on
     the host by the pack's scorer and grouped (`groups.group_keys`); the targets are the weakest groups
     (`weakness.select_targets`, `min_support` 20, `k` 2). A rerun on another GPU or vLLM build may still differ, so
     the report records the job and the hash of its predictions file, and `check` recomputes the report from that
     file. The report holds the group table, the targets, counts, the seed and sampler, and the hashes of its inputs
-    and code: no item text and no model output."""
+    and code, and the decoding mode: no item text and no model output."""
 
     name = "gsm8k_find_weaknesses"
     inputs = {"base": SCHEMA_MODEL_REF, "dev_set": SCHEMA_DEV_SET}
@@ -1625,7 +1635,8 @@ class FindWeaknesses(_JobStage):
         self._base(ctx, hashes=False)
         n = len(self._dev(ctx))
         return Proposal(self.name, f"generate answers to the {n} dev rows with the model under test in {p['image']} "
-                        f"(one seed, {DEV_SEED}, the deployment sampler), score them and name the weakest groups", {},
+                        f"({decoding_text(ROUND_SAMPLER, [DEV_SEED])}, the round's sampler), score them and name "
+                        "the weakest groups", {},
                         self._estimate())
 
     def run(self, ctx: StageContext, decision: dict) -> dict[str, ArtifactRef]:
@@ -1637,7 +1648,7 @@ class FindWeaknesses(_JobStage):
         inputs = backend.new_output_dir(f"{DEV_INPUTS_DIR}-{digest}")
         _write_bytes(inputs / "items.jsonl", b"".join(canonical_json({"item_id": i, "input": r["input"]}) + b"\n"
                                                       for i, r in enumerate(dev)))
-        _write_bytes(inputs / "sampler.json", canonical_json(sampler_doc(dict(SAMPLER), [DEV_SEED])))
+        _write_bytes(inputs / "sampler.json", canonical_json(sampler_doc(dict(ROUND_SAMPLER), [DEV_SEED])))
         _write_bytes(inputs / "generate_vllm.py", job_mod.GENERATE_SCRIPT.read_bytes())
         j = job_mod.generate_job(image=p["image"], python_dir=p["python_dir"], inputs_dir=inputs, model_dir=model_dir,
                                  seed=DEV_SEED, gpu_hours_est=self.gpu_hours_est, time_limit_s=DEV_TIME_LIMIT_S,
@@ -1651,7 +1662,7 @@ class FindWeaknesses(_JobStage):
                           "read `gatedtrain project job logs`, fix the cause and run the stage again")
         sha, predictions = self._predictions(backend, job_id, len(dev))
         report = {**_meta(SCHEMA_FAILURE_REPORT), **failure_analysis(dev, predictions), "seed": DEV_SEED,
-                  "sampler": dict(SAMPLER), "min_support": MIN_SUPPORT, "k": TARGETS_K, "code_hash": code_hash(),
+                  "decoding": ROUND_DECODING, "sampler": dict(ROUND_SAMPLER), "min_support": MIN_SUPPORT, "k": TARGETS_K, "code_hash": code_hash(),
                   "base_sha256": ctx.inputs["base"].sha256, "dev_set_sha256": ctx.inputs["dev_set"].sha256,
                   "job_id": job_id, "predictions_sha256": sha}
         return {"failure_report": ctx.project.write_artifact(ctx.stage or self.name, "failure_report", report,
@@ -1680,13 +1691,13 @@ class FindWeaknesses(_JobStage):
         def bad(field_: str, message: str) -> list[Problem]:
             return [Problem("TXT-6", f"failure_report.{field_}", message, fix)]
         fixed = {"schema": SCHEMA_FAILURE_REPORT, "schema_version": SCHEMA_VERSION, "seed": DEV_SEED,
-                 "sampler": SAMPLER, "min_support": MIN_SUPPORT, "k": TARGETS_K, "code_hash": code_hash(),
+                 "decoding": ROUND_DECODING, "sampler": ROUND_SAMPLER, "min_support": MIN_SUPPORT, "k": TARGETS_K, "code_hash": code_hash(),
                  "base_sha256": ctx.inputs["base"].sha256, "dev_set_sha256": ctx.inputs["dev_set"].sha256}
         if not isinstance(r, dict):
             return bad("schema", "the report is not an object")
         for key, want in fixed.items():
             if r.get(key) != want:
-                return bad(key, f"{key} is not this stage's (its inputs, seed, sampler or code)")
+                return bad(key, f"{key} is not this stage's (its inputs, seed, decoding, sampler or code)")
         if ctx.backend is None:
             return bad("job_id", "the job backend is needed to re-read the predictions")
         try:

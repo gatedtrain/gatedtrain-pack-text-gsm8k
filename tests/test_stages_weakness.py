@@ -25,7 +25,7 @@ from gatedtrain.errors import Refused
 
 from gatedtrain_pack_text_gsm8k import job, scenario, stages, weakness
 from gatedtrain_pack_text_gsm8k.stages import FindWeaknesses, SplitDev
-from test_stages import CLOCK, IMAGE, SAMPLER, _Layout
+from test_stages import CLOCK, IMAGE, _Layout
 
 FAKE_VLLM = Path(__file__).resolve().parent / "fakevllm"
 DATA_DIGEST = "sha256:" + "ab" * 32
@@ -118,18 +118,32 @@ class DeclarationTests(unittest.TestCase):
         self.assertEqual((FindWeaknesses.needs, FindWeaknesses.trains), (frozenset({"gpu"}), False))
         self.assertEqual(FindWeaknesses.gpu_hours_est, stages.DEV_GPU_HOURS)
 
-    def test_dev_estimate_covers_greedy_one_request_at_a_time(self):
-        # The 0.2.0 determinism probe (README "Decoding"): two greedy passes over 399 items with max_num_seqs=1 took
-        # 17 min 42 s for the base model. The dev generation is one pass over at most DEV_CAP items.
-        seconds_per_item = (17 * 60 + 42) / (2 * 399)
-        need_s = stages.DEV_CAP * seconds_per_item
-        self.assertGreaterEqual(stages.DEV_GPU_HOURS * 3600, need_s)
-        # The plan's batch limit, the keeper's own generator limit for one container (scenario.TIME_LIMIT_S), with
-        # room for 1.75 times the probe's pace (a dev job that runs out spends no alpha; it is run again).
+    def test_dev_estimate_covers_sampled_pace(self):
+        """The dev generation is one sampled pass over at most DEV_CAP items with vLLM's default batching. Measured in
+        G2 (base model, 24 GB GPU): 0.0274 s per generation (four sampled passes over 200 items in the keeper's
+        container flags) and 49 s from the dev job's start to the engine being ready. Derived: 49 + 500 x 0.0274, about
+        63 s; the estimate is three times that, rounded up to 0.01 GPU hours."""
+        self.assertEqual((stages.DEV_SAMPLED_S_PER_GENERATION, stages.DEV_JOB_STARTUP_S, stages.DEV_GPU_MARGIN),
+                         (0.0274, 49, 3))
+        need_s = stages.DEV_JOB_STARTUP_S + stages.DEV_CAP * stages.DEV_SAMPLED_S_PER_GENERATION
+        self.assertAlmostEqual(need_s, 62.7, places=6)
+        self.assertEqual(stages.DEV_GPU_HOURS, 0.06)
+        self.assertGreaterEqual(stages.DEV_GPU_HOURS * 3600, stages.DEV_GPU_MARGIN * need_s)
+        self.assertLess(stages.DEV_GPU_HOURS * 3600 - stages.DEV_GPU_MARGIN * need_s, 36)    # at most 0.01 h above
+        # The plan's batch limit stays the keeper's own generator limit for one container (scenario.TIME_LIMIT_S):
+        # about 19 times the derived time, so it also holds a model whose answers are much longer (a dev job that
+        # runs out spends no alpha; it is run again).
         self.assertEqual(stages.DEV_TIME_LIMIT_S, scenario.TIME_LIMIT_S)
         self.assertEqual(stages.DEV_TIME_LIMIT_S, 1200)
-        self.assertGreaterEqual(stages.DEV_TIME_LIMIT_S, 1.75 * need_s)
-        self.assertEqual(stages.SAMPLER, stages.DECODINGS["greedy"][0])
+        self.assertGreaterEqual(stages.DEV_TIME_LIMIT_S, 19 * need_s)
+
+    def test_dev_job_uses_the_round_decoding(self):
+        """The dev answers are drawn with the round's sampler (ROUND_DECODING, sampled) and the first of the round's
+        seeds, so the error analysis sees the decoder the sealed tests use."""
+        self.assertEqual(stages.ROUND_DECODING, "sampled")
+        self.assertEqual(stages.DEV_SEED, stages.ROUND_SEEDS[0])
+        self.assertEqual(stages.DEV_SEED, 11)
+        self.assertEqual(stages.ROUND_SAMPLER, stages.SAMPLED_SAMPLER)
 
 
 class SplitDevTests(WeaknessLayout):
@@ -194,14 +208,16 @@ class FindWeaknessesTests(WeaknessLayout):
         self.assertEqual([p for p, _ in spec.tmpfs], ["/tmp"])
         self.assertEqual(dict(spec.env), job.ENV)
         self.assertEqual(json.loads(by_container["/inputs/sampler.json"].read_text()),
-                         {"sampler": SAMPLER, "seeds": [stages.DEV_SEED]})
-        self.assertEqual(SAMPLER["decoding"], "greedy")
-        # 0.2.0's generator decodes greedily one request at a time, prefix caching off, and passes no seed to vLLM.
+                         {"sampler": stages.SAMPLED_SAMPLER, "seeds": [11]})
+        self.assertNotIn("decoding", stages.SAMPLED_SAMPLER)
+        # the generator's sampled path: vLLM's default batching (no max_num_seqs, prefix caching left to vLLM) and the
+        # seed passed with the request
         events = [json.loads(x) for x in self.vllm_record.read_text(encoding="utf-8").split("\n") if x]
         [llm] = [e for e in events if e["event"] == "llm"]
-        self.assertEqual((llm["kwargs"]["max_num_seqs"], llm["kwargs"]["enable_prefix_caching"]), (1, False))
+        self.assertNotIn("max_num_seqs", llm["kwargs"])
+        self.assertNotIn("enable_prefix_caching", llm["kwargs"])
         [gen] = [e for e in events if e["event"] == "generate"]
-        self.assertEqual((gen["sampling"]["temperature"], gen["sampling"]["seed"]), (0.0, None))
+        self.assertEqual((gen["sampling"]["temperature"], gen["sampling"]["seed"]), (0.7, 11))
         self.assertEqual(by_container["/inputs/generate_vllm.py"].read_bytes(),
                          (Path(stages.__file__).parent / "generate_vllm.py").read_bytes())
         [job_id] = self.job_ids()
@@ -213,7 +229,8 @@ class FindWeaknessesTests(WeaknessLayout):
         lines = (Path(arts["output_dir"]) / "predictions.jsonl").read_text().split("\n")[:-1]
         self.assertEqual(len(lines), 40)
         report = self.proj.read_artifact(out["failure_report"])
-        self.assertEqual((report["seed"], report["sampler"], report["n_dev"]), (stages.DEV_SEED, SAMPLER, 40))
+        self.assertEqual((report["decoding"], report["seed"], report["sampler"], report["n_dev"]),
+                         ("sampled", 11, stages.SAMPLED_SAMPLER, 40))
         self.assertEqual(report["job_id"], job_id)
         self.assertEqual(FindWeaknesses().check(ctx, out), [])
         # A second run of the same inputs reattaches to the job: no second container, the same report.
@@ -302,7 +319,8 @@ class FindWeaknessesTests(WeaknessLayout):
             "targets": {**report, "targets": list(reversed(report["targets"])) + ["question_len_bucket=long"]},
             "groups": {**report, "groups": [{**g0, "errors": g0["errors"] + 1}] + report["groups"][1:]},
             "seed": {**report, "seed": report["seed"] + 1},
-            "sampler": {**report, "sampler": dict(stages.SAMPLED_SAMPLER)},    # the other decoding of the pack
+            "sampler": {**report, "sampler": dict(stages.GREEDY_SAMPLER)},     # the other decoding of the pack
+            "decoding": {**report, "decoding": "greedy"},
             "base": {**report, "base_sha256": "sha256:" + "0" * 64},
             "job": {**report, "job_id": "j-unknown"},
             "n_dev": {**report, "n_dev": report["n_dev"] - 1},
