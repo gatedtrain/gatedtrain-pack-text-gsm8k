@@ -33,9 +33,17 @@ PROMPT = ("Solve the following math problem step by step. Put your final numeric
 # into the container on its own, so the constant lives here and `regression.py` imports it. An item is multiple
 # choice only if its raw input string starts with the sentinel followed by a newline; nothing else is inspected.
 MC4_SENTINEL = "[gatedtrain-mc4]"
-# The letter-answer prompt of a multiple-choice item. `answer.score_mc` reads the `<answer>X</answer>` form it asks for.
-MC_PROMPT = ("Answer the following multiple-choice question. You may reason briefly. Then give only the letter of the "
-             "correct choice (A, B, C or D) in the form <answer>X</answer>.\n\nQuestion: {}")
+# The letter-answer prompt of a multiple-choice item. `answer.score_mc` reads the `<answer>X</answer>` form it asks for;
+# the prompt states that form before and after the question, with a one-shot example. MEASURED (2026-11-25, generator
+# probes in the keeper's inference container, Qwen3-0.6B base and a LoRA-trained round-1 model, sampled T 0.7, seeds
+# 11-14, 60 fresh synthetic four-choice items): well-formed tag in 95.8 % (base) and 98.8 % (trained) of answers,
+# against 7.5 % and 24.2 % for the earlier one-sentence prompt. Formats were probed, not ability; see the README
+# ("How a multiple-choice item is prompted"). A new text needs a new measurement.
+MC_PROMPT = ("Answer the multiple-choice question. Reason in a few short lines, then end your reply with exactly one "
+             "line <answer>X</answer>, where X is A, B, C or D. If no choice seems exactly right, pick the closest "
+             "one.\n\nExample:\nQuestion: What is 3 + 4?\nA. 6\nB. 12\nC. 7\nD. 8\nReply: 3 + 4 = 7, which is choice "
+             "C.\n<answer>C</answer>\n\nQuestion: {}\n\nEnd your reply with exactly one line: <answer>X</answer> where "
+             "X is A, B, C or D. Do not use \\boxed or any other format.")
 SAMPLER_KEYS = frozenset({"name", "temperature", "top_p", "max_new_tokens", "enable_thinking", "decoding"})
 PREDICTIONS = "predictions.jsonl"
 

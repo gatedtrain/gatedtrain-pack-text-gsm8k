@@ -14,7 +14,13 @@ FIXTURES = Path(__file__).parent / "fixtures"
 # fixture question's formatted prompt (utf-8, each followed by one NUL byte), and over the bare template.
 ANCHOR_CORPUS_SHA256 = "9ad1293adf42ba7512c96d10f927040663050cd0feacfac932d839aab8a56594"
 ANCHOR_TEMPLATE_SHA256 = "1d67598989ff8bbffbf52e9a9a4312a2c308a2f3f5090965b69fe5d07f50cb28"
+# sha256 of the letter prompt's template (utf-8) as MEASURED for tag compliance (README, "How a multiple-choice item
+# is prompted"). A new text needs a new measurement on the base and a trained model before this value changes.
+MC_PROMPT_SHA256 = "9f2ed3fbab8a6bf982374df6c6e108926e3bb3439641a3ae754c82a08fd08aa7"
+# The answer form the scorer `mc_letter` reads; the letter prompt states it before and after the question.
+ANSWER_FORM = "<answer>X</answer>"
 BODY = "Which gas is most abundant?\nA. Oxygen\nB. Nitrogen\nC. Argon\nD. Neon"
+REPO = Path(gen.__file__).resolve().parent.parent.parent
 
 
 def corpus():
@@ -59,6 +65,32 @@ class PromptTests(unittest.TestCase):
         self.assertTrue(gen.MC4_SENTINEL.isascii())
         self.assertNotIn("\n", gen.MC4_SENTINEL)
         self.assertTrue(gen.MC4_SENTINEL)
+
+    def test_letter_prompt_is_the_measured_one(self):
+        self.assertEqual(hashlib.sha256(gen.MC_PROMPT.encode("utf-8")).hexdigest(), MC_PROMPT_SHA256)
+
+    def test_letter_prompt_has_one_slot_and_states_the_form_before_and_after_the_question(self):
+        self.assertEqual(gen.MC_PROMPT.count("{}"), 1)
+        head, tail = gen.MC_PROMPT.split("{}")
+        self.assertNotIn("{", head + tail)
+        self.assertNotIn("}", head + tail)
+        self.assertIn(ANSWER_FORM, head)
+        self.assertIn(ANSWER_FORM, tail)
+        self.assertTrue(gen.MC_PROMPT.isascii())
+
+    def test_braces_in_a_question_are_inert(self):
+        """`str.format` reads only the template: braces in an item's text reach the model as they are."""
+        body = "Is {} or {0} or {x} or }{ or {{ the set {1, 2}?\nA. a\nB. b\nC. c\nD. d"
+        head, tail = gen.MC_PROMPT.split("{}")
+        self.assertEqual(gen.build_prompt(f"{gen.MC4_SENTINEL}\n{body}"), head + body + tail)
+        math_head, math_tail = gen.PROMPT.split("{}")
+        self.assertEqual(gen.build_prompt(body), math_head + body + math_tail)
+
+    def test_readme_records_the_generator_hash(self):
+        """The release notes name the hash of this generator file (gatedtrain's `file_sha256` form), which changes
+        with every prompt change."""
+        from gatedtrain.canonical import file_sha256
+        self.assertIn(f"`{file_sha256(Path(gen.__file__))}`", (REPO / "README.md").read_text(encoding="utf-8"))
 
 
 class ScriptTests(unittest.TestCase):

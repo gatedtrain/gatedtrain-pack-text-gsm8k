@@ -263,7 +263,7 @@ def oracle_vllm(script, labels: dict, log: Path | None = None) -> types.ModuleTy
     the sentinel line and the body; the math prompt a math item) and answers by `oracle_answer` with the label of that
     input in `labels`. An unknown prompt or input raises. With `log`, each `generate` call appends one JSON line of
     counts and engine facts (never an input or answer)."""
-    math_head, mc_head = script.PROMPT.split("{}")[0], script.MC_PROMPT.split("{}")[0]
+    math_head, (mc_head, mc_tail) = script.PROMPT.split("{}")[0], script.MC_PROMPT.split("{}")
     mod = types.ModuleType("vllm")
 
     class SamplingParams:
@@ -296,7 +296,8 @@ def oracle_vllm(script, labels: dict, log: Path | None = None) -> types.ModuleTy
                 assert prompt.startswith(CHAT_USER) and prompt.endswith(CHAT_ASSISTANT), "not the chat template"
                 content = prompt[len(CHAT_USER):-len(CHAT_ASSISTANT)]
                 if content.startswith(mc_head):
-                    kind, text = "mc", f"{script.MC4_SENTINEL}\n{content[len(mc_head):]}"
+                    assert content.endswith(mc_tail), "a letter prompt without its closing instruction"
+                    kind, text = "mc", f"{script.MC4_SENTINEL}\n{content[len(mc_head):len(content) - len(mc_tail)]}"
                 elif content.startswith(math_head):
                     kind, text = "math", content[len(math_head):]
                 else:

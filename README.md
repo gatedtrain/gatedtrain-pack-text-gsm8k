@@ -62,8 +62,11 @@ work as in 0.2.0, apart from the generator hash below.
   letter prompt: a pack-level workaround until the keeper has a per-set prompt. `gatedtrain-pack-text-gsm8k-data`
   refuses a question that starts with that line.
 - **The generator hash differs from the 0.1.0 and the 0.2.0 generators.** `generate_vllm.py` gained the sentinel
-  branch, so a registration made with this release names another generator hash than one made with 0.1.0 or 0.2.0.
-  The math prompts are byte for byte those of 0.1.0 and 0.2.0 (a test records their hash).
+  branch and a letter prompt measured for answer-tag compliance (see [Regression sets](#regression-sets)), so a
+  registration made with this release names another generator hash than one made with 0.1.0 or 0.2.0. This release's
+  file: `sha256:7f4618ba7cbf28adfe915476cb24ab098f857b37824eab825f3795563d2493cc` (gatedtrain's `file_sha256`; a test
+  checks that this note names the shipped file's hash). The math prompts are byte for byte those of 0.1.0 and 0.2.0 (a
+  test records their hash).
 - **The runtime lock now contains `peft` 0.21.2** (for `gsm8k_update_lora`; no other pin changed). `smoke` and
   `train` refuse a runtime directory whose `uv.lock` is not the pack's, so rebuild every existing training runtime
   venv from the new lock, for full-parameter projects too: copy `runtime/pyproject.toml` and `runtime/uv.lock` again
@@ -497,7 +500,7 @@ A self-rewriting campaign guards what it must not lose with a regression set (a 
 non-inferiority). The pack ships **pointers only** (`scenario.REGRESSION_SETS`, with the scorer, licence and minimum row
 count of each) and a converter; it ships and fetches no data. The default set is `mmlu-test-mc4`: the MMLU test split
 (four-choice questions), scored by the scorer `mc_letter` (`answer.score_mc`: the letter of the last `<answer>X</answer>`,
-else the last standalone ASCII letter A-D; no letter scores 0).
+else, with no tag at all, a response that is only a lone letter; no letter scores 0; details under Known limits below).
 
 What the owner does:
 
@@ -521,6 +524,51 @@ model sees, and every other item gets the math prompt, byte for byte as in 0.1.0
 the keeper runs one generator per model and has no per-set prompt. The proper fix is a per-set prompt in the
 registration; that is an owner / gatedtrain item for a later version, and this marker is to be replaced then.
 
+The letter prompt (`generate_vllm.MC_PROMPT`) is **measured** for answer-tag compliance: the share of answers whose last
+`<answer>...</answer>` holds exactly one of A-D, the only form `mc_letter` scores apart from a bare letter. Owner rule
+(2026-11-25): a multiple-choice set may serve as a campaign's regression set only once that compliance is at least 90 %
+for the base model and for a trained round-1 model. The earlier one-sentence prompt (V0 below) reached 8.75 % and
+22.5 % in a first probe, while about 65 % of the answers named the right letter in another form (`\boxed{B}`,
+"Answer: B"), so `mc_letter` measured the format, not the ability. Only the prompt changed; the scorer did not.
+
+How it was measured (2026-11-25): generator probes, not the keeper: the pack's generator run in the keeper's inference
+container image with the keeper's container flags, only `MC_PROMPT` swapped per variant; Qwen3-0.6B (base) and a
+LoRA-trained round-1 model of the G3 dry run (whose files matched the keeper's record by sha256); campaign decoding
+(temperature 0.7, top_p 1.0, seeds 11-14, at most 1,024 new tokens), 60 items x 4 seeds = 240 answers per cell. The
+items are a **format probe, not an ability measure**: the screening set is 5 rows of an MMLU test fixture and 55
+synthetic items (a GSM8K train word problem, not in any sealed set, with its numeric answer and three numeric
+distractors as choices A-D); the confirmation set is 60 fresh synthetic items (other rows, other distractors, letter
+drawn at random), run after the variant was chosen. Compliance in %, point estimate [Wilson 95 % interval over the
+240 answers; answers to one item are correlated: an item-cluster bootstrap gives intervals of about the same width for
+Vf (lower ends 93.3 to 96.7) and up to about 5 points wider for the weaker variants]:
+
+| Variant (instruction) | Screen, base | Screen, trained | Fresh, base | Fresh, trained |
+|---|---|---|---|---|
+| V0: one sentence, form at the end of the instruction (0.3.0 before this change) | 12.1 [8.6, 16.8] | 23.8 [18.8, 29.5] | 7.5 [4.8, 11.5] | 24.2 [19.2, 30.0] |
+| Va: form stated before and after the question, example tag | 100 [98.4, 100] | 90.8 [86.5, 93.9] | | |
+| Vb: one worked example | 95.4 [92.0, 97.4] | 87.9 [83.2, 91.5] | | |
+| Vc: one line after the question, "do not use \boxed" | 81.7 [76.3, 86.1] | 72.9 [67.0, 78.1] | | |
+| Vd: Vb and Vc together | 97.9 [95.2, 99.1] | 94.6 [91.0, 96.8] | 95.0 [91.5, 97.1] | 94.2 [90.5, 96.5] |
+| Ve: letter only, no explanation | 86.7 [81.8, 90.4] | 68.8 [62.6, 74.3] | | |
+| **Vf (shipped): Vd, reasoning "in a few short lines", "pick the closest"** | 98.3 [95.8, 99.4] | 97.1 [94.1, 98.6] | **95.8 [92.5, 97.7]** | **98.8 [96.4, 99.6]** |
+
+Vf was added after the first screening run, and Vd and Vf were screened in a second run (Vd again: 97.5 and 95.4, the
+spread of a re-run). Vf was chosen before the fresh run by the higher screening compliance of the weaker (trained)
+model: Vf 97.1 against Vd 95.0 (Vd's two runs pooled). Under greedy decoding (one pass, 60 fresh items) Vf reached
+96.7 [88.6, 99.1] (base) and 98.3 [91.1, 99.7] (trained). The `mc_letter` score with Vf on the fresh items was 0.47
+(base) and 0.73 (trained), against 0.05 and 0.21 with V0; these are scores on synthetic arithmetic items, not an
+ability claim. Va is fully compliant on the base model only because that model then answers with the tag alone (about
+7 tokens, no reasoning). With Vf, most misses of the trained model (9 of 10, screening and fresh runs) are long
+answers (2,100 to 3,900 characters) that stop without a tag; most misses of the base model are short ones that copy
+the instruction (`<answer>X</answer> where X is ...`) or write "Answer: D. 234". The example's letter C is chosen
+somewhat more often by the base model (about 33 % of its tags on the fresh items, where C is the right letter of 22 %).
+
+**What this means for the regression set.** The 90 % target is met on these items for both models, by the point
+estimate and by the lower Wilson bound. The items prove that the models follow the format; they are not the items of
+a real regression set. Before a multiple-choice set is used as a campaign's regression set, its own items must be
+probed the same way (base and trained model, campaign decoding) and reach the target; until then the regression set
+stays a held-out GSM8K set, as in the G3 dry run. The pointer default (`scenario.REGRESSION_SETS`) is unchanged.
+
 Known limits: a public default set's sealed rows are public, so a model may have seen them in pre-training, and
 that contamination can mask forgetting; prefer the owner's own data as the regression set where there is any. When
 replay from regression sets is wired, multiple-choice rows must be filtered out or given their own prompt and reward
@@ -531,8 +579,9 @@ converter's de-duplication key is the sha256 of the rendered input (question and
 choices is a separate row. It reads a source of at most 256 MiB, lists at most 100 refused lines (the total is
 given) and writes its output through a temporary file, with the owner's umask.
 
-The sentinel branch changed `generate_vllm.py`, so its hash differs from the 0.1.0 and 0.2.0 generators (see
-[Changes in 0.3.0](#changes-in-030)). Nothing in the pack pins the hash in code (it is computed from the file). The
+The sentinel branch and the measured letter prompt changed `generate_vllm.py`, so its hash differs from the 0.1.0 and
+0.2.0 generators (see [Changes in 0.3.0](#changes-in-030)). Nothing in the pack pins the file's hash in code (it is
+computed from the file); a test pins the letter prompt's text, so a new text fails until it is measured again. The
 letter prompt runs under either decoding.
 
 ## What the keeper checks and what is cooperative
