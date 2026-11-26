@@ -67,6 +67,17 @@ SAMPLED_SAMPLER = {"name": "vllm", "temperature": 0.7, "top_p": 1.0, "max_new_to
 SAMPLED_SEEDS = [11, 12, 13, 14]
 DECODINGS = {"greedy": (GREEDY_SAMPLER, GREEDY_SEEDS), "sampled": (SAMPLED_SAMPLER, SAMPLED_SEEDS)}
 SAMPLER, EVAL_SEEDS = GREEDY_SAMPLER, GREEDY_SEEDS
+# The decoding of every round of a self-rewriting campaign (owner decision 2026-11-25, option A of the sampled-campaign
+# design): a pack constant, not a param, so neither the agent nor the pipeline author picks it. Why sampled: the
+# keeper runs one container per arm and stops it at 1,200 s (scenario.TIME_LIMIT_S, AN-25); greedy decoding runs one
+# request at a time plus AN-26's control pass and fits only a few hundred items per arm, while sampled decoding (four
+# seeds, vLLM's default batching) runs a default campaign set of 1,595 items in about 194 s (derived from the measured
+# pace, README "Campaign rounds"). The estimand changes with it: an arm's score estimates the expected score under this
+# sampler (temperature 0.7, 4 seeds), it is not bitwise reproducible and not a greedy score, and no determinism check
+# applies (AN-26 is greedy-only). `round_deployment()` is the file a person passes to `gatedtrain campaign create
+# --deployment`, so that the campaign confirmation names the mode and the keeper pins it from the start.
+ROUND_DECODING = "sampled"
+ROUND_SAMPLER, ROUND_SEEDS = DECODINGS[ROUND_DECODING]
 # train_grpo.py PROFILES (max_steps); `train_job` passes no --max-steps, so these are the only steps a job runs.
 PROFILE_STEPS = {"smoke": 10, "full": 100}
 TRAINING_SEED = 42                      # train_grpo.py COMMON["seed"]
@@ -122,6 +133,10 @@ MAX_MODEL_FILE_BYTES = 64 << 30
 MAX_RECORD_BYTES = 1 << 20
 MAX_SCANNED_RECORDS = 10_000
 MAX_DIR_ENTRIES = 10_000
+# The campaign's records (`records.jsonl`, the keeper's signed envelopes the driver keeps) are read only up to this
+# size when `use_chain_head` looks for the signed confirmation: they hold a few signed records per round, a few KB each,
+# so a campaign at the round cap stays far below it; over the bound is refused, never read in part.
+MAX_CAMPAIGN_RECORDS_BYTES = 16 << 20
 _CHECKPOINT = re.compile(r"checkpoint-([0-9]+)")
 _CHUNK = 1 << 20
 
@@ -433,6 +448,23 @@ class ChooseTaskAndBase:
         return _check_base(ctx, outputs, "TXT-2", "rerun gsm8k_choose_task_and_base", sampler, seeds)
 
 
+def round_deployment() -> dict:
+    """The deployment of every campaign round, `{sampler, eval_seeds}` of ROUND_DECODING (a copy): the content of the
+    file `gatedtrain campaign create --deployment` takes (`gatedtrain-pack-text-gsm8k-deployment` prints it) and the
+    sampler and seeds `gsm8k_use_chain_head` deploys."""
+    return {"sampler": dict(ROUND_SAMPLER), "eval_seeds": list(ROUND_SEEDS)}
+
+
+def decoding_text(sampler: Any, seeds: Any) -> str:
+    """A deployment in words for plans and refusals: its mode, temperature and seeds (`seeds` as given)."""
+    if not isinstance(sampler, dict):
+        return "a deployment without a sampler"
+    greedy = sampler.get("decoding") == "greedy" or sampler.get("temperature") == 0
+    seeds_ = ", ".join(str(s) for s in seeds) if isinstance(seeds, list) else repr(seeds)
+    return (f"{'greedy' if greedy else 'sampled'} decoding (temperature {sampler.get('temperature')!r}, "
+            f"seed{'' if isinstance(seeds, list) and len(seeds) == 1 else 's'} {seeds_})")
+
+
 def _base_choices(sampler: dict, seeds: list) -> dict:
     """The decision a base stage proposes: the task and the deployed sampler and seeds."""
     return {"task": "gsm8k", "sampler": dict(sampler), "eval_seeds": list(seeds)}
@@ -563,6 +595,46 @@ def _entries(path: Path) -> list[os.DirEntry]:
     return sorted(out, key=lambda e: e.name)
 
 
+_RECORDS_FIX = ("keep the campaign's records.jsonl as `gatedtrain campaign` writes it: a plain file of the keeper's "
+                "signed records")
+
+
+def campaign_confirmation(campaign: Any) -> dict | None:
+    """The record of the campaign's signed `campaign_confirmation` (the values the person confirmed, with the
+    `deployment` when the campaign was created with one), from the campaign's `records.jsonl`, where `gatedtrain
+    campaign confirm` keeps the keeper's envelope: verified against the key the campaign is bound to and naming the
+    campaign. None when the records hold no such envelope (lines that are not one are skipped). Read without following
+    a link and only up to MAX_CAMPAIGN_RECORDS_BYTES (TXT-6 otherwise). An early check for the pack only: the keeper
+    enforces the pinned deployment itself (AN-8)."""
+    from gatedtrain.ainative import signing
+    from gatedtrain.ainative.campaign_client import RECORDS
+
+    try:
+        fd = os.open(campaign.root / RECORDS, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        raise _refuse("TXT-6", "campaign", f"the campaign's {RECORDS} cannot be read (a link, or not a readable file)",
+                      _RECORDS_FIX) from None
+    with os.fdopen(fd, "rb") as f:
+        regular = stat.S_ISREG(os.fstat(f.fileno()).st_mode)
+        data = f.read(MAX_CAMPAIGN_RECORDS_BYTES + 1) if regular else b""
+    if not regular or len(data) > MAX_CAMPAIGN_RECORDS_BYTES:
+        raise _refuse("TXT-6", "campaign", f"the campaign's {RECORDS} is not a regular file or holds more than "
+                      f"{MAX_CAMPAIGN_RECORDS_BYTES} bytes; it is not read in part", _RECORDS_FIX)
+    for line in data.split(b"\n"):
+        if b"campaign_confirmation" not in line:
+            continue
+        try:
+            env = json.loads(line)
+            record = signing.verify(env, campaign.public, kind="campaign_confirmation")
+        except (ValueError, Refused):
+            continue
+        if record.get("campaign_id") == campaign.campaign_id:
+            return record
+    return None
+
+
 @dataclasses.dataclass
 class _Scan:
     """What the search in the other round projects read, for the refusal text."""
@@ -588,8 +660,12 @@ class UseChainHead:
     while copying removes the copies this run wrote. The keeper checks the baseline's file hashes against its chain
     head again at `evaluate_sealed`, so another directory cannot become the base. The head must be exactly the six
     deployable files (the start model directory too: the `base-model` directory `gsm8k_choose_task_and_base` writes
-    is one). The deployment is the pack's default decoding (SAMPLER and EVAL_SEEDS: greedy), the same in every
-    round, which the keeper pins at the campaign's first round (AN-8); there is no `decoding` param. TXT-6."""
+    is one). The deployment is the pack's round decoding (ROUND_DECODING, sampled: ROUND_SAMPLER and ROUND_SEEDS),
+    the same in every round; there is no `decoding` param. The keeper pins the deployment the campaign was created with
+    (`campaign create --deployment`, named in the person's confirmation), else round 1's, and refuses a round that
+    registers another (AN-8). Before it asks the keeper, the stage reads the campaign's signed confirmation from the
+    campaign's records (`campaign_confirmation`): a confirmed deployment other than the round decoding refuses the stage
+    (the round could not register); no confirmation, or one without a deployment, is named in the plan. TXT-6."""
 
     name = "gsm8k_use_chain_head"
     version = "0.1"
@@ -694,10 +770,36 @@ class UseChainHead:
             scan.projects += refs > 0
         return out
 
-    def _resolve(self, ctx: StageContext) -> tuple[dict[str, str], dict[str, tuple[Path, int]], list[str]]:
-        """(the head `{name: sha256}`, the file holding each name's bytes and its hashed size, the sources used).
-        Refused (TXT-6) unless every file of the head has a candidate whose sha256 is the keeper's."""
+    @staticmethod
+    def _decoding(campaign: Any) -> str:
+        """The round decoding in words with what pins it, for the plan; TXT-6 when the campaign's signed confirmation
+        names a deployment other than the round decoding (`campaign_confirmation`)."""
+        mine = decoding_text(ROUND_SAMPLER, ROUND_SEEDS)
+        record = campaign_confirmation(campaign)
+        if record is None:
+            return (f"{mine} (no signed campaign confirmation in the campaign's records: the keeper checks the "
+                    "pinned deployment at registration)")
+        dep = record.get("deployment")
+        if dep is None:
+            return (f"{mine} (the campaign was created without --deployment: round 1's registration pins it for "
+                    "every round)")
+        sampler = dep.get("sampler") if isinstance(dep, dict) else None
+        seeds = dep.get("eval_seeds") if isinstance(dep, dict) else None
+        if sampler != ROUND_SAMPLER or seeds != ROUND_SEEDS:
+            raise _refuse("TXT-6", "deployment", f"the campaign was confirmed with {decoding_text(sampler, seeds)}, "
+                          f"but this pack's rounds deploy {mine} (ROUND_DECODING {ROUND_DECODING!r}); the keeper would "
+                          "refuse the round's registration (AN-8)",
+                          "a confirmed campaign keeps its decoding: create a new campaign with `gatedtrain campaign "
+                          "create --deployment FILE`, FILE holding what `gatedtrain-pack-text-gsm8k-deployment` "
+                          "prints, or run the rounds with the pack release the campaign was created for")
+        return f"{mine}, as the campaign's signed confirmation pins it"
+
+    def _resolve(self, ctx: StageContext) -> tuple[dict[str, str], dict[str, tuple[Path, int]], list[str], str]:
+        """(the head `{name: sha256}`, the file holding each name's bytes and its hashed size, the sources used, the
+        round decoding in words). Refused (TXT-6) when the campaign's confirmation pins another decoding, and unless
+        every file of the head has a candidate whose sha256 is the keeper's."""
         own, campaign = self._campaign(ctx)
+        decoding = self._decoding(campaign)
         head = self._head(ctx)
         try:
             start = campaign.start_model_dir()
@@ -741,17 +843,17 @@ class UseChainHead:
             raise _refuse("TXT-6", "chain_head", f"no file holds the bytes of the keeper's chain head for "
                           f"{', '.join(missing)} ({where}); every candidate is hashed and only a file with the "
                           "keeper's sha256 is used", _BYTES_FIX)
-        return head, found, sorted(set(sources.values()))
+        return head, found, sorted(set(sources.values())), decoding
 
     def plan(self, ctx: StageContext) -> Proposal:
-        head, _, sources = self._resolve(ctx)
+        head, _, sources, decoding = self._resolve(ctx)
         return Proposal(self.name, f"task: GSM8K final numeric answer; base model: the campaign's chain head "
                         f"({len(head)} files whose sha256 the keeper gives), their bytes found in "
-                        f"{' and '.join(sources)}, copied for the keeper", _base_choices(SAMPLER, EVAL_SEEDS),
-                        {"gpu_hours": 0.0})
+                        f"{' and '.join(sources)}, copied for the keeper; deployment: {decoding}",
+                        _base_choices(ROUND_SAMPLER, ROUND_SEEDS), {"gpu_hours": 0.0})
 
     def run(self, ctx: StageContext, decision: dict) -> dict[str, ArtifactRef]:
-        head, found, _ = self._resolve(ctx)
+        head, found, _, _ = self._resolve(ctx)
         out = _backend(ctx, self.name).new_output_dir(BASE_DIR)
         files, written = [], []
         try:
@@ -767,10 +869,10 @@ class UseChainHead:
                 except OSError:
                     pass
             raise
-        return _write_base(ctx, ctx.stage or self.name, files, SAMPLER, EVAL_SEEDS)
+        return _write_base(ctx, ctx.stage or self.name, files, ROUND_SAMPLER, ROUND_SEEDS)
 
     def check(self, ctx: StageContext, outputs: dict[str, ArtifactRef]) -> list[Problem]:
-        return _check_base(ctx, outputs, "TXT-6", "rerun gsm8k_use_chain_head", SAMPLER, EVAL_SEEDS)
+        return _check_base(ctx, outputs, "TXT-6", "rerun gsm8k_use_chain_head", ROUND_SAMPLER, ROUND_SEEDS)
 
 
 def _copy_checked(src: Path, dst: Path, sha256: str, size: int) -> bool:

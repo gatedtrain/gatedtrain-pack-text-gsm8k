@@ -202,6 +202,7 @@ What the pack registers with gatedtrain:
 | `gatedtrain.adapters` | `text-gsm8k-grpo` | `adapter.py` `PLUGIN`: the training job's trainer row and the evaluator row |
 | console script | `gatedtrain-pack-text-gsm8k-data` | `data.py`: GSM8K rows to the intake format |
 | console script | `gatedtrain-pack-text-gsm8k-regression` | `regression.py`: a multiple-choice source to a regression set's intake format, see [Regression sets](#regression-sets) |
+| console script | `gatedtrain-pack-text-gsm8k-deployment` | `deployment.py`: prints the campaign rounds' deployment (sampled decoding) as the JSON file for `gatedtrain campaign create --deployment`, see [Campaign rounds](#campaign-rounds) |
 
 The pack derives from the recipe
 [`gatedtrain-recipe-trl-grpo-gsm8k`](https://github.com/gatedtrain/gatedtrain-recipe-trl-grpo-gsm8k) (its training
@@ -404,12 +405,24 @@ runs after `preregister`.
       open("/srv/gatedtrain/models/Qwen3-0.6B-start/chat_template.jinja", "wb").write(t.encode("utf-8"))'
   chmod 0644 /srv/gatedtrain/models/Qwen3-0.6B-start/*
   ```
-- **Decoding.** Every round deploys the pack's default greedy decoding (see [Decoding](#decoding)): `use_chain_head`
-  takes no `decoding` param, and the keeper refuses a round whose sampler or seeds differ from the campaign's first
-  round. `find_weaknesses` generates the dev answers with the same sampler and one seed (unused by greedy decoding),
-  one request at a time: about 11 minutes for 500 dev rows at the probe's pace, estimated at 0.2 GPU hours, limit 20
-  minutes (the keeper's own limit for one generator container, about 1.8 times the probe's pace; a dev job that runs
-  out spends no alpha and is run again).
+- **Decoding.** Every round deploys the pack's round decoding, `stages.ROUND_DECODING`: sampled, the 0.1.0 mode
+  (temperature 0.7, top_p 1.0, at most 1,024 new tokens, four samples per item under seeds 11, 12, 13, 14), not the
+  greedy default of `pipeline.yaml`. It is a pack constant: `use_chain_head` takes no `decoding` param. Create the
+  campaign with that deployment, so that the confirmation names the mode and the keeper pins it from the start:
+
+  ```sh
+  gatedtrain-pack-text-gsm8k-deployment > round-deployment.json
+  gatedtrain campaign create <campaign-dir> --deployment round-deployment.json ...
+  ```
+
+  The keeper refuses a round whose sampler or seeds differ from the pinned deployment (AN-8). `use_chain_head` reads
+  the campaign's signed confirmation from the campaign's `records.jsonl` and refuses, before it copies anything, a
+  confirmed deployment other than the round decoding; without `--deployment` the confirmation says the mode is not
+  pinned until round 1, and round 1's registration pins the round decoding.
+- **Dev answers.** `find_weaknesses` generates the dev answers with the pack's default greedy sampler and one seed
+  (unused by greedy decoding), one request at a time: about 11 minutes for 500 dev rows at the probe's pace,
+  estimated at 0.2 GPU hours, limit 20 minutes (the keeper's own limit for one generator container, about 1.8 times
+  the probe's pace; a dev job that runs out spends no alpha and is run again).
 - **Smoke on the LoRA path.** `smoke` runs `lora_smoke`, so MM-38 judges the LoRA run; `update_lora` requires a smoke
   PASS of `lora_smoke` (and `gsm8k_train` one of the full-parameter `smoke`).
 - **Replay.** `build_targeted_train_set` gets the empty replay record of `empty_replay`: replay from the regression

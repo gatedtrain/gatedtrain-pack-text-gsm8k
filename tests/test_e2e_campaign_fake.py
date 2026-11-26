@@ -340,7 +340,11 @@ class CampaignEndToEndTest(unittest.TestCase):
         # the generator: every run used the real generate_vllm.py; the keeper's runs scored R items with the letter
         # prompt (sentinel) and S/C items with the math prompt, the dev runs only math items
         log = [json.loads(x) for x in self.gen_log.read_text(encoding="utf-8").split("\n") if x]
-        self.assertTrue(all(e["greedy_engine"] and e["seed"] is None for e in log))
+        # the keeper's arms decode with the round decoding (sampled: one pass per seed, default batching); the dev
+        # job still uses the greedy deployment sampler
+        sampled = [e for e in log if not e["greedy_engine"]]
+        self.assertEqual({(e["temperature"], e["seed"]) for e in sampled}, {(0.7, s) for s in stages.SAMPLED_SEEDS})
+        self.assertTrue(all(e["seed"] is None and e["temperature"] == 0 for e in log if e["greedy_engine"]))
         self.assertTrue(any(e["mc"] > 0 and e["math"] == 0 for e in log))
         self.assertTrue(any(e["math"] > 0 and e["mc"] == 0 for e in log))
         self.assertEqual({e["generation"] for e in log}, {0, 1, 2})

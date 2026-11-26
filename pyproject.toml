@@ -30,6 +30,7 @@ gatedtrain_pack_text_gsm8k = [
 [project.scripts]
 gatedtrain-pack-text-gsm8k-data = "gatedtrain_pack_text_gsm8k.data:main"
 gatedtrain-pack-text-gsm8k-regression = "gatedtrain_pack_text_gsm8k.regression:main"
+gatedtrain-pack-text-gsm8k-deployment = "gatedtrain_pack_text_gsm8k.deployment:main"
 
 [project.entry-points."gatedtrain.scenarios"]
 text-gsm8k = "gatedtrain_pack_text_gsm8k.scenario:SCENARIO"

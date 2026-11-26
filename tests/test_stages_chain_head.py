@@ -18,7 +18,7 @@ from unittest import mock
 
 from gatedtrain.ainative import signing
 from gatedtrain.ainative.backend import LocalBackend
-from gatedtrain.ainative.campaign_client import BINDING, BINDING_SCHEMA, PUBLIC_KEY, SETUP, SETUP_SCHEMA
+from gatedtrain.ainative.campaign_client import BINDING, BINDING_SCHEMA, PUBLIC_KEY, RECORDS, SETUP, SETUP_SCHEMA
 from gatedtrain.ainative.pipeline import PipelineSpec, StageRef, pipeline_problems
 from gatedtrain.ainative.project import create_project
 from gatedtrain.ainative.stage import builtin_stages
@@ -29,7 +29,7 @@ from gatedtrain.errors import Problem, Refused
 from _pack_fakes import SIX
 from gatedtrain_pack_text_gsm8k import stages
 from gatedtrain_pack_text_gsm8k.stages import UseChainHead
-from test_stages import CLOCK, SAMPLER, _Layout, mode
+from test_stages import CLOCK, _Layout, mode
 
 CAMPAIGN_ID = "sha256:" + "c" * 64
 
@@ -179,7 +179,7 @@ class ChainHeadTests(ChainLayout):
             self.assertNotEqual(p.parent, self.start)
         dep = self.proj.read_artifact(out["deployment"])
         self.assertEqual((dep["schema"], dep["sampler"], dep["eval_seeds"]),
-                         (SCHEMA_DEPLOYMENT, SAMPLER, stages.EVAL_SEEDS))
+                         (SCHEMA_DEPLOYMENT, stages.SAMPLED_SAMPLER, stages.SAMPLED_SEEDS))
         self.assertEqual(UseChainHead().check(ctx, out), [])
         self.assertEqual(keeper.calls, 1)
         # A rerun leaves identical copies as they are (same inode), as ChooseTaskAndBase does.
@@ -342,10 +342,145 @@ class ChainHeadTests(ChainLayout):
     def test_plan_names_the_source_and_has_no_side_effects(self):
         ctx = self.ctx(trust=FakeKeeper(self.start_files), planning=True)
         prop = UseChainHead().plan(ctx)
-        self.assertEqual(prop.choices, {"task": "gsm8k", "sampler": SAMPLER, "eval_seeds": stages.EVAL_SEEDS})
+        self.assertEqual(prop.choices, {"task": "gsm8k", "sampler": stages.SAMPLED_SAMPLER,
+                                        "eval_seeds": stages.SAMPLED_SEEDS})
         self.assertEqual(prop.estimate, {"gpu_hours": 0.0})
         self.assertIn("chain head", prop.summary)
         self.assertIn("start model", prop.summary)
+        self.assertNoBase()
+
+
+# The pack's 0.1.0 sampler and seeds (v0.1.0 stages.py `SAMPLER`, `EVAL_SEEDS`), copied here as test data: the
+# sampled round decoding must be exactly the mode the 0.1.0 runs registered.
+V010_SAMPLER = {"name": "vllm", "temperature": 0.7, "top_p": 1.0, "max_new_tokens": 1024, "enable_thinking": False}
+V010_SEEDS = [11, 12, 13, 14]
+
+
+class RoundDecodingTests(ChainLayout):
+    """The round decoding (owner decision 2026-11-25, option A): a pack constant, sampled, the 0.1.0 sampler and
+    seeds; `use_chain_head` deploys it in every round and takes no param to change it."""
+
+    def confirm(self, deployment, *, key=None, campaign_id=CAMPAIGN_ID):
+        """Append to the campaign's records a `campaign_confirmation` envelope as the keeper signs it (the
+        confirmation values, with `deployment` only when the campaign was created with one), signed by `key` (default:
+        the key the campaign is bound to)."""
+        record = {"campaign_id": campaign_id, "sentence": "I confirm.", "peer_uid": os.getuid(), "utc": "x"}
+        if deployment is not None:
+            record["deployment"] = {"sampler": dict(deployment[0]), "eval_seeds": list(deployment[1]),
+                                    "samples_per_item": len(deployment[1])}
+        env = signing.sign(key or signing.load_private_key(self.tmp / "keeper.key"), "campaign_confirmation",
+                           record)
+        with open(self.croot / RECORDS, "ab") as f:
+            f.write(canonical_json(env) + b"\n")
+
+    def test_round_deployment_is_sampled(self):
+        """ROUND_DECODING is `sampled`; the round deployment is the 0.1.0 sampler and seeds, with no `decoding` key
+        (gatedtrain reads its absence as sampled), and the keeper's own deployment checks accept it as gatedtrain's
+        `campaign create --deployment` and the campaign open check it."""
+        from gatedtrain.ainative.keeper import texts
+        from gatedtrain.ainative.keeper.state import KeeperState
+        from gatedtrain.registration import check_deployment
+        self.assertEqual(stages.ROUND_DECODING, "sampled")
+        self.assertEqual(stages.DECODINGS[stages.ROUND_DECODING], (stages.SAMPLED_SAMPLER, stages.SAMPLED_SEEDS))
+        self.assertEqual((stages.SAMPLED_SAMPLER, stages.SAMPLED_SEEDS), (V010_SAMPLER, V010_SEEDS))
+        dep = stages.round_deployment()
+        self.assertEqual(dep, {"sampler": V010_SAMPLER, "eval_seeds": V010_SEEDS})
+        self.assertNotIn("decoding", dep["sampler"])
+        dep["sampler"]["temperature"] = 0                               # a copy: the constants stay as they are
+        self.assertEqual(stages.SAMPLED_SAMPLER["temperature"], 0.7)
+        dep = stages.round_deployment()
+        self.assertEqual(check_deployment(dep, greedy_allowed=False), [])
+        self.assertEqual(KeeperState._campaign_deployment(dep),
+                         {"sampler": V010_SAMPLER, "eval_seeds": V010_SEEDS, "samples_per_item": 4})
+        self.assertEqual([t for _, t in texts.decoding_tokens(KeeperState._campaign_deployment(dep))],
+                         ["sampled decoding", "temperature 0.7", "4 samples per item"])
+        # the use_chain_head deployment record is the same sampler and seeds
+        ctx, out = self.use(self.start_files)
+        rec = self.proj.read_artifact(out["deployment"])
+        self.assertEqual({k: rec[k] for k in ("sampler", "eval_seeds")}, dep)
+
+    def test_still_takes_no_params(self):
+        """Option A: no `decoding` param. gatedtrain's pipeline check refuses it as unknown (AN-4), and the stage
+        refuses it from a hand-built context before it reads a file (TXT-6)."""
+        self.assertEqual(UseChainHead.params, frozenset())
+        registry = {**builtin_stages(), UseChainHead.name: UseChainHead}
+        spec = PipelineSpec("p", [StageRef("use_chain_head", UseChainHead.name, {"decoding": "greedy"})])
+        problems = [p for p in pipeline_problems(spec, registry) if p.field.startswith("stages[0].params")]
+        self.assertEqual([(p.rule, p.field) for p in problems], [("AN-4", "stages[0].params.decoding")])
+        for planning in (True, False):
+            ctx = self.ctx(trust=FakeKeeper(self.start_files), params={"decoding": "greedy"}, planning=planning)
+            with self.assertRaises(Refused) as cm:
+                (UseChainHead().plan if planning else lambda c: UseChainHead().run(c, {}))(ctx)
+            self.assertRule(cm, "TXT-6", "params", "decoding")
+        self.assertNoBase()
+
+    def test_check_refuses_greedy_round_deployment(self):
+        ctx, out = self.use(self.start_files)
+        self.assertEqual(UseChainHead().check(ctx, out), [])
+        rec = self.proj.read_artifact(out["deployment"])
+        for sampler, seeds in (stages.DECODINGS["greedy"], (stages.SAMPLED_SAMPLER, [11])):
+            with self.subTest(sampler=sampler, seeds=seeds):
+                bad = self.proj.write_artifact("use_chain_head", "deployment",
+                                               {**rec, "sampler": dict(sampler), "eval_seeds": list(seeds)},
+                                               SCHEMA_DEPLOYMENT)
+                problems = UseChainHead().check(ctx, {**out, "deployment": bad})
+                self.assertEqual([(p.rule, p.field) for p in problems], [("TXT-6", "deployment")])
+
+    def test_confirmed_deployment_must_be_the_round_decoding(self):
+        """A campaign created with `--deployment` holds it in its signed confirmation (kept in the campaign's
+        records.jsonl): a deployment other than the pack's round decoding refuses the stage at plan and at run, before
+        a file is read or written, naming both; the keeper would refuse the round's registration anyway (AN-8)."""
+        self.confirm(stages.DECODINGS["greedy"])
+        for planning in (True, False):
+            ctx = self.ctx(trust=FakeKeeper(self.start_files), planning=planning)
+            with mock.patch.object(stages, "_candidate", side_effect=AssertionError("read")), \
+                    self.assertRaises(Refused) as cm:
+                (UseChainHead().plan if planning else lambda c: UseChainHead().run(c, {}))(ctx)
+            self.assertRule(cm, "TXT-6", "deployment", "greedy", "sampled", "--deployment", "fix")
+        self.assertNoBase()
+
+    def test_confirmed_sampled_deployment_is_named_in_the_plan(self):
+        self.confirm(stages.DECODINGS["sampled"])
+        prop = UseChainHead().plan(self.ctx(trust=FakeKeeper(self.start_files), planning=True))
+        self.assertIn("sampled decoding", prop.summary)
+        self.assertIn("as the campaign's signed confirmation pins it", prop.summary)
+        ctx, out = self.use(self.start_files)
+        self.assertEqual(UseChainHead().check(ctx, out), [])
+
+    def test_unknown_confirmed_deployment_is_not_checked(self):
+        """Nothing the pack can check: no records, a confirmation without a deployment (a campaign created without
+        `--deployment`: round 1's registration pins the round decoding), a confirmation of another campaign or one
+        signed by another key (not the keeper's: ignored). The stage runs and its plan says what pins the decoding."""
+        prop = UseChainHead().plan(self.ctx(trust=FakeKeeper(self.start_files), planning=True))
+        self.assertIn("no signed campaign confirmation", prop.summary)
+        other = self.tmp / "other.key"
+        signing.generate_key(other)
+        self.confirm(stages.DECODINGS["greedy"], key=signing.load_private_key(other))
+        self.confirm(stages.DECODINGS["greedy"], campaign_id="sha256:" + "d" * 64)
+        prop = UseChainHead().plan(self.ctx(trust=FakeKeeper(self.start_files), planning=True))
+        self.assertIn("no signed campaign confirmation", prop.summary)
+        self.confirm(None)
+        prop = UseChainHead().plan(self.ctx(trust=FakeKeeper(self.start_files), planning=True))
+        self.assertIn("round 1's registration pins", prop.summary)
+        ctx, out = self.use(self.start_files)
+        self.assertEqual(UseChainHead().check(ctx, out), [])
+
+    def test_campaign_records_read_is_bounded(self):
+        """The records are read only up to MAX_CAMPAIGN_RECORDS_BYTES (over it: refused, never read in part), and
+        never through a link."""
+        self.confirm(stages.DECODINGS["sampled"])
+        size = (self.croot / RECORDS).stat().st_size
+        with mock.patch.object(stages, "MAX_CAMPAIGN_RECORDS_BYTES", size - 1):
+            with self.assertRaises(Refused) as cm:
+                UseChainHead().plan(self.ctx(trust=FakeKeeper(self.start_files), planning=True))
+        self.assertRule(cm, "TXT-6", "campaign", "fix")
+        with mock.patch.object(stages, "MAX_CAMPAIGN_RECORDS_BYTES", size):
+            UseChainHead().plan(self.ctx(trust=FakeKeeper(self.start_files), planning=True))
+        (self.croot / RECORDS).unlink()
+        (self.croot / RECORDS).symlink_to(self.tmp / "keeper.key")      # a link is not followed
+        with self.assertRaises(Refused) as cm:
+            UseChainHead().plan(self.ctx(trust=FakeKeeper(self.start_files), planning=True))
+        self.assertRule(cm, "TXT-6", "campaign")
         self.assertNoBase()
 
 
