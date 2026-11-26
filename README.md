@@ -62,11 +62,13 @@ work as in 0.2.0, apart from the generator hash below.
   letter prompt: a pack-level workaround until the keeper has a per-set prompt. `gatedtrain-pack-text-gsm8k-data`
   refuses a question that starts with that line.
 - **The generator hash differs from the 0.1.0 and the 0.2.0 generators.** `generate_vllm.py` gained the sentinel
-  branch and a letter prompt measured for answer-tag compliance (see [Regression sets](#regression-sets)), so a
-  registration made with this release names another generator hash than one made with 0.1.0 or 0.2.0. This release's
-  file: `sha256:7f4618ba7cbf28adfe915476cb24ab098f857b37824eab825f3795563d2493cc` (gatedtrain's `file_sha256`; a test
-  checks that this note names the shipped file's hash). The math prompts are byte for byte those of 0.1.0 and 0.2.0 (a
-  test records their hash).
+  branch and a letter prompt measured for answer-tag compliance (see [Regression sets](#regression-sets)). A
+  registration names the generator by pack and name only (`base_model` holds `model_ref_sha256`, `scenario_pack` and
+  `generator`); the file's content enters through the keeper's signed environment record, whose per-distribution
+  `files_sha256` covers the installed pack's files and so changes with this file. This release's file:
+  `sha256:9f1dcba99e8505ec2418f2ee909b4caba544cfab5002afd3ab8e8180af6d1d32` (as gatedtrain's `file_sha256` reports it;
+  a test checks that this note names the shipped file's hash). The math prompts are byte for byte those of 0.1.0 and
+  0.2.0 (a test records their hash).
 - **The runtime lock now contains `peft` 0.21.2** (for `gsm8k_update_lora`; no other pin changed). `smoke` and
   `train` refuse a runtime directory whose `uv.lock` is not the pack's, so rebuild every existing training runtime
   venv from the new lock, for full-parameter projects too: copy `runtime/pyproject.toml` and `runtime/uv.lock` again
@@ -531,24 +533,27 @@ for the base model and for a trained round-1 model. The earlier one-sentence pro
 22.5 % in a first probe, while about 65 % of the answers named the right letter in another form (`\boxed{B}`,
 "Answer: B"), so `mc_letter` measured the format, not the ability. Only the prompt changed; the scorer did not.
 
-How it was measured (2026-11-25): generator probes, not the keeper: the pack's generator run in the keeper's inference
-container image with the keeper's container flags, only `MC_PROMPT` swapped per variant; Qwen3-0.6B (base) and a
+How it was measured (2026-11-26, 04:21-04:46 UTC): generator probes, not the keeper: the pack's generator run in the
+keeper's inference container image with the keeper's container flags, only `MC_PROMPT` swapped per variant (the
+shipped text is byte for byte the measured Vf; the file's hash below also covers comments); Qwen3-0.6B (base) and a
 LoRA-trained round-1 model of the G3 dry run (whose files matched the keeper's record by sha256); campaign decoding
 (temperature 0.7, top_p 1.0, seeds 11-14, at most 1,024 new tokens), 60 items x 4 seeds = 240 answers per cell. The
-items are a **format probe, not an ability measure**: the screening set is 5 rows of an MMLU test fixture and 55
-synthetic items (a GSM8K train word problem, not in any sealed set, with its numeric answer and three numeric
-distractors as choices A-D); the confirmation set is 60 fresh synthetic items (other rows, other distractors, letter
-drawn at random), run after the variant was chosen. Compliance in %, point estimate [Wilson 95 % interval over the
+items are a **format probe, not an ability measure**: the screening set is 5 rows of an MMLU test fixture (all
+abstract algebra, with short choices of 1 to 13 characters) and 55 synthetic items (a GSM8K train word problem, not
+in any sealed set, with its numeric answer and three numeric distractors as choices A-D); the confirmation set is 60
+fresh synthetic items (other rows, other distractors, letter drawn at random), run after the variant was chosen. The
+prompt's example and nearly all items are arithmetic with short numeric choices: there is no evidence here for
+knowledge questions or long-text choices. Compliance in %, point estimate [Wilson 95 % interval over the
 240 answers; answers to one item are correlated: an item-cluster bootstrap gives intervals of about the same width for
 Vf (lower ends 93.3 to 96.7) and up to about 5 points wider for the weaker variants]:
 
 | Variant (instruction) | Screen, base | Screen, trained | Fresh, base | Fresh, trained |
 |---|---|---|---|---|
-| V0: one sentence, form at the end of the instruction (0.3.0 before this change) | 12.1 [8.6, 16.8] | 23.8 [18.8, 29.5] | 7.5 [4.8, 11.5] | 24.2 [19.2, 30.0] |
+| V0: one sentence, form at the end of the instruction (this branch's earlier prompt, never released) | 12.1 [8.5, 16.8] | 23.8 [18.8, 29.5] | 7.5 [4.8, 11.5] | 24.2 [19.2, 30.0] |
 | Va: form stated before and after the question, example tag | 100 [98.4, 100] | 90.8 [86.5, 93.9] | | |
 | Vb: one worked example | 95.4 [92.0, 97.4] | 87.9 [83.2, 91.5] | | |
 | Vc: one line after the question, "do not use \boxed" | 81.7 [76.3, 86.1] | 72.9 [67.0, 78.1] | | |
-| Vd: Vb and Vc together | 97.9 [95.2, 99.1] | 94.6 [91.0, 96.8] | 95.0 [91.5, 97.1] | 94.2 [90.5, 96.5] |
+| Vd: Vb and Vc together | 97.9 [95.2, 99.1] | 94.6 [91.0, 96.8] | 95.0 [91.5, 97.1] | 94.2 [90.4, 96.5] |
 | Ve: letter only, no explanation | 86.7 [81.8, 90.4] | 68.8 [62.6, 74.3] | | |
 | **Vf (shipped): Vd, reasoning "in a few short lines", "pick the closest"** | 98.3 [95.8, 99.4] | 97.1 [94.1, 98.6] | **95.8 [92.5, 97.7]** | **98.8 [96.4, 99.6]** |
 
@@ -560,14 +565,29 @@ model: Vf 97.1 against Vd 95.0 (Vd's two runs pooled). Under greedy decoding (on
 ability claim. Va is fully compliant on the base model only because that model then answers with the tag alone (about
 7 tokens, no reasoning). With Vf, most misses of the trained model (9 of 10, screening and fresh runs) are long
 answers (2,100 to 3,900 characters) that stop without a tag; most misses of the base model are short ones that copy
-the instruction (`<answer>X</answer> where X is ...`) or write "Answer: D. 234". The example's letter C is chosen
-somewhat more often by the base model (about 33 % of its tags on the fresh items, where C is the right letter of 22 %).
+the instruction (`<answer>X</answer> where X is ...`) or write "Answer: D. 234".
 
 **What this means for the regression set.** The 90 % target is met on these items for both models, by the point
 estimate and by the lower Wilson bound. The items prove that the models follow the format; they are not the items of
 a real regression set. Before a multiple-choice set is used as a campaign's regression set, its own items must be
 probed the same way (base and trained model, campaign decoding) and reach the target; until then the regression set
 stays a held-out GSM8K set, as in the G3 dry run. The pointer default (`scenario.REGRESSION_SETS`) is unchanged.
+
+Known limits of the letter prompt:
+
+- **Compliance asymmetry between the arms.** An answer without a well-formed tag scores 0, so a compliance gap `g`
+  between candidate and baseline shifts the measured regression difference by about `g x p` (`p` the accuracy on
+  the compliant answers). For a real multiple-choice set, compare the two arms' compliance as well and require
+  `g x p` to be much smaller than the set's margin `d_R` before using it as the regression set.
+- **Letter bias.** With Vf the base model chose C for about 33 % of its tags on the fresh items, where C is the right
+  letter of 22 %. The example's answer is C, but the base model also preferred C under V0, which has no example, so
+  the bias is not only the example's. The check on real items must compare the tag-letter distributions of both arms
+  with the label distribution.
+- **Instruction side effects.** "If no choice seems exactly right, pick the closest one" removes abstention, and
+  "reason in a few short lines" also shortens reasoning on knowledge questions; neither effect was measured on such
+  questions.
+- **Selection bias.** Vf was designed after the first screening run and chosen on screening numbers, so the screening
+  columns are optimistic for it; only the fresh-set columns are unbiased estimates.
 
 Known limits: a public default set's sealed rows are public, so a model may have seen them in pre-training, and
 that contamination can mask forgetting; prefer the owner's own data as the regression set where there is any. When

@@ -87,10 +87,19 @@ class PromptTests(unittest.TestCase):
         self.assertEqual(gen.build_prompt(body), math_head + body + math_tail)
 
     def test_readme_records_the_generator_hash(self):
-        """The release notes name the hash of this generator file (gatedtrain's `file_sha256` form), which changes
-        with every prompt change."""
-        from gatedtrain.canonical import file_sha256
-        self.assertIn(f"`{file_sha256(Path(gen.__file__))}`", (REPO / "README.md").read_text(encoding="utf-8"))
+        """The release notes name the hash of this generator file (`sha256:<hex>`, the form gatedtrain's
+        `file_sha256` reports), which changes with every prompt change."""
+        digest = "sha256:" + hashlib.sha256(Path(gen.__file__).read_bytes()).hexdigest()
+        self.assertIn(f"`{digest}`", (REPO / "README.md").read_text(encoding="utf-8"))
+
+    def test_readme_states_how_the_generator_file_reaches_the_records(self):
+        """A registration names the generator by pack and name only; the file's content reaches the keeper's signed
+        environment record (per-distribution `files_sha256`). The notes must not claim a generator hash in the
+        registration."""
+        flat = " ".join((REPO / "README.md").read_text(encoding="utf-8").split())
+        self.assertNotIn("names another generator hash", flat)
+        self.assertIn("environment record", flat)
+        self.assertIn("`files_sha256`", flat)
 
 
 class ScriptTests(unittest.TestCase):
