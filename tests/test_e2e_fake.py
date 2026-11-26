@@ -12,8 +12,8 @@ Nothing touches Docker, a GPU or the host's Docker groups:
 - the keeper is a same-user subprocess (gatedtrain's `tests/_keeper.py`, started through `fake_cli.py`) whose
   inference containers run on its own `FakeRuntime` (`GATEDTRAIN_TEST_KEEPER_RUNTIME`) and are played by
   `_pack_fakes.play_inference`: the candidate answers every item right, the base answers 0;
-- the keeper's eval tree is a temporary directory holding a stand-in interpreter file, which the batch generator
-  names through `GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON`;
+- the keeper's eval tree is a temporary directory holding a stand-in interpreter file, which the keeper names with
+  `--eval-python` (the pack's variable for it was removed in 0.4.0);
 - the switches make the Docker CLI runtime and the `nvidia-smi` probe raise, and every subprocess finds a `docker`
   and an `nvidia-smi` on its `PATH` that only leave a mark: the test fails when a mark exists.
 

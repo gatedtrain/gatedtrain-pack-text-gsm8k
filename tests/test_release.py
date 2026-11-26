@@ -176,6 +176,25 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(words=words):
                 self.assertIn(words, notes)
 
+    def test_the_eval_python_variable_is_removed_everywhere_the_readme_names_it(self):
+        """0.3.1 announced that `GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON` goes in 0.4.0; every mention says it was
+        removed and names the keeper's `--eval-python`, none says it still works, and the 0.4.0 notes list it under the
+        changes for existing users."""
+        from gatedtrain_pack_text_gsm8k import scenario
+        flat = flat_readme()
+        at = [i for i in range(len(flat)) if flat.startswith(scenario.EVAL_PYTHON_ENV, i)]
+        self.assertGreaterEqual(len(at), 3)
+        for i in at:
+            near = flat[max(0, i - 200):i + 200]
+            with self.subTest(near=near):
+                self.assertIn("removed in pack 0.4.0", near)
+                self.assertIn("--eval-python", near)
+                self.assertNotIn("still works", near)
+        notes = flat[flat.index(f"## Changes in {VERSION}"):]
+        notes = notes[:notes.index("## ", 3)]
+        users = notes[notes.index("Changes for existing users"):]
+        self.assertIn(scenario.EVAL_PYTHON_ENV, users[:users.index("Known limits")])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -143,12 +143,14 @@ class OwnerChannels(unittest.TestCase):
         self.assertIn("deprecated", err.getvalue())
         self.assertIn("[packs.text-gsm8k]", err.getvalue())
 
-    def test_the_eval_python_variable_is_deprecated_and_says_so(self) -> None:
+    def test_the_eval_python_variable_is_removed_and_says_so(self) -> None:
+        """Removed in 0.4.0, as 0.3.1 announced: a set variable is refused on stderr, naming the keeper's option."""
         err = io.StringIO()
         with redirect_stderr(err):
-            self.assertEqual(scenario.eval_python({scenario.EVAL_PYTHON_ENV: "/e/bin/python"}), "/e/bin/python")
+            with self.assertRaises(ValueError):
+                scenario.eval_python({scenario.EVAL_PYTHON_ENV: "/e/bin/python"})
             self.assertEqual(scenario.eval_python({}), scenario.DEFAULT_EVAL_PYTHON)
-        self.assertEqual(err.getvalue().count("deprecated"), 1)
+        self.assertEqual(err.getvalue().count("removed in pack 0.4.0"), 1)
         self.assertIn("--eval-python", err.getvalue())
 
 

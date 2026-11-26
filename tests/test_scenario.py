@@ -2,8 +2,10 @@
 
 import hashlib
 import importlib
+import io
 import os
 import unittest
+from contextlib import redirect_stderr
 from importlib import metadata
 from pathlib import Path
 from unittest import mock
@@ -86,14 +88,18 @@ class ScenarioTests(unittest.TestCase):
         self.assertTrue(gen.script.is_file())
         self.assertEqual((gen.gpu, gen.time_limit_s, gen.eval_trees), (True, 1200, True))
 
-    def test_eval_python_default_and_override(self):
+    def test_eval_python_is_the_default_and_the_removed_variable_is_refused(self):
+        """0.4.0 removed `GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON` (0.3.1 announced it): the interpreter is the eval
+        venv's; the keeper's `--eval-python` moves it. A set variable, even empty or a valid path, is refused with a
+        message naming the replacement (fail closed: ignoring it would hide a misconfiguration)."""
         self.assertEqual(scenario.eval_python({}), "/opt/gatedtrain-keeper/eval-venv/bin/python")
-        self.assertEqual(scenario.eval_python({scenario.EVAL_PYTHON_ENV: ""}),
-                         "/opt/gatedtrain-keeper/eval-venv/bin/python")
-        self.assertEqual(scenario.eval_python({scenario.EVAL_PYTHON_ENV: "/srv/eval/venv/bin/python"}),
-                         "/srv/eval/venv/bin/python")
-        with self.assertRaises(ValueError):
-            scenario.eval_python({scenario.EVAL_PYTHON_ENV: "venv/bin/python"})
+        for value in ("/srv/eval/venv/bin/python", "", "venv/bin/python"):
+            with self.subTest(value=value), redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(ValueError) as cm:
+                    scenario.eval_python({scenario.EVAL_PYTHON_ENV: value})
+                for words in (scenario.EVAL_PYTHON_ENV, "removed in pack 0.4.0", "--eval-python"):
+                    self.assertIn(words, str(cm.exception))
+                self.assertEqual(err.getvalue().strip(), str(cm.exception))
 
     def test_eval_python_read_at_import(self):
         env = {k: v for k, v in os.environ.items() if k != scenario.EVAL_PYTHON_ENV}
@@ -102,12 +108,12 @@ class ScenarioTests(unittest.TestCase):
             with mock.patch.dict(os.environ, environ, clear=True):
                 importlib.reload(scenario)
         self.addCleanup(reload, dict(os.environ))
-        reload({**env, scenario.EVAL_PYTHON_ENV: "/srv/eval/venv/bin/python"})
-        self.assertEqual(scenario.BATCH.interpreter, "/srv/eval/venv/bin/python")
+        reload(env)
+        self.assertEqual(scenario.BATCH.interpreter, "/opt/gatedtrain-keeper/eval-venv/bin/python")
         self.assertEqual(scenario.SCENARIO.batch_generators["text_gsm8k_vllm"].interpreter,
-                         "/srv/eval/venv/bin/python")
-        with self.assertRaises(ValueError):
-            reload({**env, scenario.EVAL_PYTHON_ENV: "relative/python"})
+                         "/opt/gatedtrain-keeper/eval-venv/bin/python")
+        with redirect_stderr(io.StringIO()), self.assertRaises(ValueError):    # the pack fails to load (AN-8)
+            reload({**env, scenario.EVAL_PYTHON_ENV: "/srv/eval/venv/bin/python"})
         reload(env)
         self.assertEqual(scenario.BATCH.interpreter, "/opt/gatedtrain-keeper/eval-venv/bin/python")
 

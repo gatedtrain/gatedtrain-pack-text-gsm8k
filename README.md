@@ -85,6 +85,12 @@ work as in 0.3.1, apart from the generator hash below.
 - CI tests against gatedtrain v0.8.0 (its tag for the source checkout of the end to end's harness, and
   `gatedtrain==0.8.0` from PyPI).
 
+Changes for existing users:
+
+- **`GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON` was removed in pack 0.4.0**, as 0.3.1 announced; use the keeper's
+  `--eval-python PATH`. A keeper whose environment still sets the variable (even to an empty value) cannot load the
+  pack: the pack refuses with a message on stderr naming `--eval-python`, and gatedtrain refuses the pack (AN-8).
+
 Known limits of this release:
 
 - Decoding, evaluation time and GPU hours of campaign rounds: see
@@ -169,7 +175,8 @@ Known limits:
 - Known limits of this release: no GPU end to end run was made with gatedtrain 0.7 (the CPU tests use fake containers);
   the keeper's eval tree still comes from `gatedtrain setup host`, a script for root, in both keeper modes (a user-owned
   eval tree for a same-user keeper has not been tried); the pack's own paths (`/opt/gatedtrain-keeper/...` for the eval
-  interpreter, `GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON`) are unchanged.
+  interpreter, `GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON`) are unchanged. (The variable was removed in pack 0.4.0; use the
+  keeper's `--eval-python`.)
 
 ## Changes in 0.2.0
 
@@ -380,9 +387,9 @@ The script builds `/opt/gatedtrain-keeper/eval-venv` from that interpreter, whic
 root-owned and not group- or other-writable, and does not install it itself). The keeper serves the eval venv
 read-only to its containers. The generator's interpreter is `bin/python` of the eval venv `gatedtrain setup host` builds; start the keeper with
 `--eval-python PATH` when the eval venv lives elsewhere (the value is part of the keeper's signed environment record).
-The variable `GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON` still works as a deprecated workaround, prints a notice, and is
-removed in pack 0.4.0. The keeper still runs it only when that interpreter is a regular file inside one of its `--eval-tree`
-directories.
+The variable `GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON` was removed in pack 0.4.0; use the keeper's `--eval-python`: when
+the keeper's environment still sets it, the pack refuses to load and says so on stderr. The keeper runs the interpreter
+only when it is a regular file inside one of its `--eval-tree` directories.
 
 ## The pipeline params
 
@@ -672,8 +679,9 @@ keeper's `--eval-python`.
   the old behaviour on an 8.9 GPU adds `cuda_arch: "8.9"`. The smoke memory bound is the owner's (the host file's
   `gpu_mem_limit_gb`, default 22.5 GB, unchanged); the `memory_limit_gb` param of `smoke` can only lower it, a higher value is
   refused; the smoke record keeps both bounds. The runtime directory is the host file's `[packs.text-gsm8k] runtime_dir`
-  and the eval interpreter the keeper's `--eval-python`; the two variables are deprecated workarounds (removed with
-  gatedtrain 0.9.0 and pack 0.4.0). These need gatedtrain 0.7.1, which adds them.
+  and the eval interpreter the keeper's `--eval-python`; the two variables are deprecated workarounds (the runtime
+  variable is removed with gatedtrain 0.9.0; `GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON` was removed in pack 0.4.0, use the
+  keeper's `--eval-python`). These need gatedtrain 0.7.1, which adds them.
 - Values the pack shared with gatedtrain are imported from it (the generator's time limit, the eval venv's location, the
   memory bound); the GPU-hour estimates, the trl version (read from `runtime/uv.lock`) and the interpreter version in the
   build advice are each written once, and `tests/test_single_source.py` checks the copies that must stay in

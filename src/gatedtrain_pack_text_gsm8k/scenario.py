@@ -5,12 +5,10 @@ and its pipeline file.
   batch generator `text_gsm8k_vllm` (`BATCH`, gatedtrain AN-25) in its inference container.
 - `BATCH` runs `generate_vllm.py` with the python of the keeper's root-owned eval venv, mounted from the keeper's eval
   trees, on the GPU. The interpreter is `bin/python` of the eval venv `gatedtrain setup host` builds
-  (`gatedtrain.ainative.hostsetup.DEFAULT_EVAL_VENV`) unless the environment variable
-  `GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON` names another absolute path when this module is imported. Only the
-  environment of the keeper's own process counts: the keeper loads its own copy of the scenario and runs the generator
-  from it, whatever the owner's shell sets. The keeper still runs the generator only when that interpreter is a
-  regular file inside one of its configured eval trees (`keeper serve --eval-tree`), so the variable can move the eval
-  venv, never take it out of those trees.
+  (`gatedtrain.ainative.hostsetup.DEFAULT_EVAL_VENV`); the keeper's own `--eval-python` option replaces it (part of
+  the keeper's signed environment record), and the keeper runs it only when it is a regular file inside one of its
+  eval trees (`keeper serve --eval-tree`). The variable `GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON` was removed in 0.4.0
+  (deprecated in 0.3.1): when it is set at import, the module refuses to load with a message naming `--eval-python`.
 - `scorers` also registers `mc_letter` (`answer.score_mc`, same file hash) for multiple-choice regression sets, and
   `REGRESSION_SETS` lists the pack's default regression sets as pointers (no data).
 - `scorers` registers `gsm8k_answer` by reference: `answer.score`, the sha256 of `answer.py` (the file that defines
@@ -40,25 +38,23 @@ NAME = "text-gsm8k"
 GENERATOR = "text_gsm8k_vllm"
 SCORER = "gsm8k_answer"
 MC_SCORER = "mc_letter"
-EVAL_PYTHON_ENV = "GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON"
+EVAL_PYTHON_ENV = "GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON"   # removed in 0.4.0: refused when set (`eval_python`)
 # The eval venv's python where `gatedtrain setup host` builds it.
 DEFAULT_EVAL_PYTHON = str(PurePosixPath(DEFAULT_EVAL_VENV) / "bin" / "python")
 TIME_LIMIT_S = DEFAULT_TIME_LIMIT_S
 
 
 def eval_python(environ: Mapping[str, str] = os.environ) -> str:
-    """The container path of the eval venv's python: `GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON` when set and not
-    empty, else `DEFAULT_EVAL_PYTHON`. A value that is not an absolute path raises ValueError (the pack then fails
-    to load, and gatedtrain refuses it, AN-8). The variable is a deprecated workaround, removed in pack 0.4.0: the keeper's
-    own `--eval-python` option (gatedtrain 0.7.1) replaces the interpreter of an eval-tree generator and is part of the
-    keeper's signed environment record. A set variable prints a notice on stderr."""
-    if environ.get(EVAL_PYTHON_ENV):
-        print(f"warning: {EVAL_PYTHON_ENV} is deprecated: start the keeper with `--eval-python` instead; the variable is "
-              "removed in pack 0.4.0", file=sys.stderr)
-    value = environ.get(EVAL_PYTHON_ENV) or DEFAULT_EVAL_PYTHON
-    if not PurePosixPath(value).is_absolute():
-        raise ValueError(f"{EVAL_PYTHON_ENV} must be an absolute path")
-    return value
+    """The container path of the eval venv's python: `DEFAULT_EVAL_PYTHON` (the keeper's `--eval-python` replaces it).
+    The removed variable `GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON`, when set at all (even empty), raises ValueError with a
+    plain message, also printed on stderr because gatedtrain refuses a pack that fails to load (AN-8) without echoing
+    its message: ignoring it would hide a misconfiguration."""
+    if EVAL_PYTHON_ENV in environ:
+        message = (f"{EVAL_PYTHON_ENV} was removed in pack 0.4.0: unset it and start the keeper with "
+                   "`--eval-python PATH` (a file inside one of its --eval-tree directories) instead")
+        print(message, file=sys.stderr)
+        raise ValueError(message)
+    return DEFAULT_EVAL_PYTHON
 
 
 BATCH = BatchGenerator(script=PACKAGE_DIR / "generate_vllm.py", interpreter=eval_python(), gpu=True,
