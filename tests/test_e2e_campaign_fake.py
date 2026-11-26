@@ -8,8 +8,10 @@ test harness (`tests/_keeper.py`, `tests/fixtures/ainative/run_cli.py`), not a d
 at a release tag is where it points.
 
 What is real: every person's step and every stage is a subprocess of `fake_cli.py --json ...` (gatedtrain's real
-command line with this pack's real entry points): `campaign create` (the target file and a regression set made by
-this pack's own converter, scorer `mc_letter`), `confirm`, `approve`, `round-open`, `project create` / `project plan`
+command line with this pack's real entry points): `campaign create` (the target file, a regression set made by
+this pack's own converter, scorer `mc_letter`, and `--deployment` with the file the pack's
+`gatedtrain-pack-text-gsm8k-deployment` prints: the sampled round decoding), `confirm` (its sentence names the sampled
+decoding, the temperature and the seeds), `approve`, `round-open`, `project create` / `project plan`
 / `project run` of each round project inside the campaign directory, `campaign status`, `close`, `report` and
 `verify`. The keeper is a real gatedtrain keeper process (`KeeperProcess`, same user): it seals S, C and R, keeps
 model_0, gives the chain head (`campaign_round_base`, read by `KeeperTrust.chain_head` in `gsm8k_use_chain_head`),
@@ -26,6 +28,11 @@ follow a fixed rule by the model's lineage (`_pack_fakes` ORACLE): model_0 (gene
 (generation 1: better on S, slightly better on R) and round 2's candidate (generation 2: better on S than round 1's,
 much worse on R). The keeper's eval venv and the training runtime are stand-in files; `nvidia-smi` and `docker` are
 trip wires.
+
+Decoding: the keeper pins the sampled deployment at create; every round registers it (the keeper's stored
+registration is checked), the keeper's arms and the dev jobs run the generator's sampled path (one pass per seed, the
+seed passed with the requests; the oracle's wording differs by seed), the closing report names it, and round 1's
+registration sent again with the greedy deployment is refused by the keeper's pin (AN-8).
 
 The rounds: round 1 passes on S and R holds (accepted, the head moves to its candidate); round 2 trains on round 1's
 candidate, passes on S but regresses on R (not accepted, the head stays); round 3 again starts from round 1's
@@ -54,7 +61,7 @@ from gatedtrain.ext import launch
 from gatedtrain.testing.fake_runtime import FakeRuntime
 
 from gatedtrain_pack_text_gsm8k import generate_vllm, job, regression, scenario, stages
-from _pack_fakes import SIX, model_generation
+from _pack_fakes import SAMPLE_MARK, SIX, model_generation
 from fake_cli import GENERATOR_LOG_ENV, LABELS_ENV
 from test_e2e_fake import SRC_ENV, TREE, TRIPWIRE, WRAPPER, base_env, gatedtrain_src, load_keeper_harness
 
@@ -223,6 +230,16 @@ class CampaignEndToEndTest(unittest.TestCase):
     def read(root: Path, rel: str) -> dict:
         return json.loads((root / rel).read_text())
 
+    def deployment_file(self) -> Path:
+        """The round deployment through the pack's own command (the console script's module), written to a file
+        for `campaign create --deployment`, as the README tells the person."""
+        proc = self.run_cmd([sys.executable, "-m", "gatedtrain_pack_text_gsm8k.deployment"])
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""), proc.stdout)
+        path = self.person / "round-deployment.json"
+        path.write_text(proc.stdout, encoding="utf-8")
+        self.assertEqual(json.loads(proc.stdout), stages.round_deployment())
+        return path
+
     def convert_regression(self) -> Path:
         """The regression set through the pack's own converter (the console script's module), with the source's
         sha256 recorded first, as the owner would."""
@@ -260,9 +277,40 @@ class CampaignEndToEndTest(unittest.TestCase):
             # gatedtrain's exit mapping: `run gate` exits 0 on PASS only, and a round project's gate result carries
             # no status by design (the agent sees only the accepted bit), so it exits 1
             self.cli("project", "run", str(proj), ref, *extra, expect=EXIT_NOT_PASS if ref == "gate" else EXIT_OK)
+            if ref == "use_chain_head":
+                self.assertIn("sampled decoding (temperature 0.7, seeds 11, 12, 13, 14), as the campaign's signed "
+                              "confirmation pins it", json.dumps(plan["data"]))
+            if ref == "preregister":
+                self.assert_registered_sampled(proj, mutate=n == 1)
         base = self.read(proj, "stages/use_chain_head/base.json")
         self.assertEqual(files_of(base), head)
         return proj
+
+    def assert_registered_sampled(self, proj: Path, *, mutate: bool) -> None:
+        """The keeper's stored registration of the round names the sampled deployment (the sampler, seeds 11-14 and
+        four samples per item), valid without the greedy allowance. With `mutate`, the same registration with the
+        greedy deployment, sent to the keeper directly as a round 1 that tried to register greedy decoding, is refused
+        by the campaign's pin (AN-8, the sampler's `decoding` field first) and stores nothing."""
+        from gatedtrain.errors import Refused
+        from gatedtrain.registration import check_contents
+
+        pid = self.read(proj, "trust/keeper.json")["project_id"]
+        digest = self.read(proj, "stages/preregister/registration.json")["hash"]
+        reg = self.kp.client.call("registration", pid, {"hash": digest})["registration"]
+        self.assertEqual((reg["sampler"], reg["clause"]["eval_seeds"], reg["clause"]["samples_per_item"]),
+                         (stages.SAMPLED_SAMPLER, stages.SAMPLED_SEEDS, len(stages.SAMPLED_SEEDS)))
+        self.assertEqual(check_contents(reg, greedy_allowed=False), [])
+        if not mutate:
+            return
+        greedy, seeds = stages.DECODINGS["greedy"]
+        bad = {**reg, "sampler": dict(greedy),
+               "clause": {**reg["clause"], "eval_seeds": list(seeds), "samples_per_item": len(seeds)}}
+        self.assertEqual(check_contents(bad, greedy_allowed=True), [])         # a valid greedy registration
+        with self.assertRaises(Refused) as cm:
+            self.kp.client.call("register", pid, {"registration": bad})
+        self.assertEqual([(p.rule, p.field) for p in cm.exception.problems],
+                         [("AN-8", "registration.sampler.decoding")])
+        self.assertEqual(self.kp.client.call("latest_registration", pid, {}), digest)
 
     def status(self, croot: Path) -> dict:
         return self.cli("campaign", "status", str(croot))["data"]
@@ -276,15 +324,22 @@ class CampaignEndToEndTest(unittest.TestCase):
         self.assertTrue(all(r["input"].startswith(generate_vllm.MC4_SENTINEL + "\n") for r in reg_rows))
 
         croot = self.tmp / "campaign"
+        deployment = self.deployment_file()
         doc = self.cli("campaign", "create", str(croot), "--keeper", str(self.kp.socket), "--data", str(self.target),
                        "--scorer", scenario.SCORER, "--round-margin", str(ROUND_MARGIN), "--start-model",
                        str(self.start_dir), "--max-rounds", "3", "--regression-data", str(reg), "--regression-name",
-                       "mc", "--regression-scorer", scenario.MC_SCORER)
+                       "mc", "--regression-scorer", scenario.MC_SCORER, "--deployment", str(deployment))
         d = doc["data"]
         self.assertEqual((d["state"], d["n_sealed_each"]), ("awaiting_confirmation", TARGET_ROWS // 4))
         self.assertEqual([(r["name"], r["scorer"], r["n_sealed"]) for r in d["regression"]],
                          [("mc", scenario.MC_SCORER, REGRESSION_ROWS // 2)])
-        self.cli("campaign", "confirm", str(croot), "--yes")
+        pinned = {**stages.round_deployment(), "samples_per_item": len(stages.SAMPLED_SEEDS)}
+        self.assertEqual(d["deployment"], pinned)
+        # the person's confirmation sentence names the decoding mode, the temperature and the seeds
+        sentence = self.cli("campaign", "confirm", str(croot), "--yes")["data"]["sentence"]
+        for words in ("sampled decoding (temperature 0.7, top_p 1, at most 1,024 new tokens, 4 samples per item "
+                      "under seeds 11, 12, 13, 14)", "an estimate of the expected score under this sampler"):
+            self.assertIn(words, sentence)
         status = self.status(croot)
         self.assertEqual(status["state"], "open")
         start = sorted([n, "sha256:" + hashlib.sha256((self.start_dir / n).read_bytes()).hexdigest()] for n in SIX)
@@ -347,6 +402,15 @@ class CampaignEndToEndTest(unittest.TestCase):
         self.assertTrue(any(e["mc"] > 0 and e["math"] == 0 for e in log))
         self.assertTrue(any(e["math"] > 0 and e["mc"] == 0 for e in log))
         self.assertEqual({e["generation"] for e in log}, {0, 1, 2})
+        # the dev jobs: one sampled pass under the first round seed, whose answers carry that seed's wording
+        for fr in (fr1, fr2):
+            self.assertEqual((fr["decoding"], fr["seed"], fr["sampler"]), ("sampled", 11, stages.SAMPLED_SAMPLER))
+        dev_out = sorted(self.out_root.rglob("predictions.jsonl"))
+        self.assertEqual(len(dev_out), 3)
+        for path in dev_out:
+            lines = [json.loads(x) for x in path.read_text(encoding="utf-8").split("\n") if x]
+            self.assertEqual({x["seed"] for x in lines}, {stages.DEV_SEED})
+            self.assertTrue(all(x["prediction"].startswith(SAMPLE_MARK.format(seed=stages.DEV_SEED)) for x in lines))
 
         # close: round 1's candidate against model_0 on C and R
         final = self.person / "final.json"
@@ -356,6 +420,8 @@ class CampaignEndToEndTest(unittest.TestCase):
         rep = self.cli("campaign", "close", str(croot), "--final", str(final), "--baseline",
                        str(baseline))["data"]["report"]
         self.assertEqual((rep["headline"], rep["regression_guard"]), ("PASS", "checked"))
+        self.assertEqual((rep["decoding"]["deployment"], rep["decoding"]["pinned_by"]), (pinned, "confirmation"))
+        self.assertTrue(rep["decoding"]["text"].startswith("decoding: sampled, temperature 0.7"))
         self.assertEqual([(r["round"], r["state"], r["accepted"], r["not_accepted_by"]) for r in rep["rounds"]],
                          [(1, "passed", True, None), (2, "passed", False, "regression"),
                           (3, "passed", False, "regression")])

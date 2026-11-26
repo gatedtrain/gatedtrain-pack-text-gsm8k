@@ -1662,7 +1662,8 @@ class FindWeaknesses(_JobStage):
                           "read `gatedtrain project job logs`, fix the cause and run the stage again")
         sha, predictions = self._predictions(backend, job_id, len(dev))
         report = {**_meta(SCHEMA_FAILURE_REPORT), **failure_analysis(dev, predictions), "seed": DEV_SEED,
-                  "decoding": ROUND_DECODING, "sampler": dict(ROUND_SAMPLER), "min_support": MIN_SUPPORT, "k": TARGETS_K, "code_hash": code_hash(),
+                  "decoding": ROUND_DECODING, "sampler": dict(ROUND_SAMPLER), "min_support": MIN_SUPPORT,
+                  "k": TARGETS_K, "code_hash": code_hash(),
                   "base_sha256": ctx.inputs["base"].sha256, "dev_set_sha256": ctx.inputs["dev_set"].sha256,
                   "job_id": job_id, "predictions_sha256": sha}
         return {"failure_report": ctx.project.write_artifact(ctx.stage or self.name, "failure_report", report,
@@ -1691,7 +1692,8 @@ class FindWeaknesses(_JobStage):
         def bad(field_: str, message: str) -> list[Problem]:
             return [Problem("TXT-6", f"failure_report.{field_}", message, fix)]
         fixed = {"schema": SCHEMA_FAILURE_REPORT, "schema_version": SCHEMA_VERSION, "seed": DEV_SEED,
-                 "decoding": ROUND_DECODING, "sampler": ROUND_SAMPLER, "min_support": MIN_SUPPORT, "k": TARGETS_K, "code_hash": code_hash(),
+                 "decoding": ROUND_DECODING, "sampler": ROUND_SAMPLER, "min_support": MIN_SUPPORT, "k": TARGETS_K,
+                 "code_hash": code_hash(),
                  "base_sha256": ctx.inputs["base"].sha256, "dev_set_sha256": ctx.inputs["dev_set"].sha256}
         if not isinstance(r, dict):
             return bad("schema", "the report is not an object")

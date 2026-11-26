@@ -230,11 +230,15 @@ def play_inference(run_spec, host_path, labels: dict, sampler_log: Path | None =
 # (letter prompt) is answered right when the sha256 of its input, as an integer modulo 10, is below MC_REACH[G]. So
 # model_0 (G 0) gets labels below 100 and about 7 in 10 choice items; round 1's candidate (G 1) labels below 1000 and
 # about 8 in 10 (better on S, R holds); round 2's candidate (G 2) every label but about 3 in 10 (better on S than G 1,
-# regresses on R). Answers are deterministic, so greedy decoding's control seed (AN-26) sees the same predictions.
+# regresses on R). Answers are deterministic, so greedy decoding's control seed (AN-26) sees the same predictions;
+# under sampled decoding only the wording differs by seed (SAMPLE_MARK).
 # A wrong math answer is the label plus one; a wrong letter is the next letter; a right letter comes after prose that
 # names another capital letter, so the scorer must take the `<answer>` tag over the prose.
 MATH_REACH = (100, 1000)
 MC_REACH = (7, 8, 3)
+# The first words of a sampled answer (`oracle_vllm`): the seed in words before the answer, so that the scorers read
+# the same number or letter whatever the seed.
+SAMPLE_MARK = "Sample under seed {seed}. "
 CHAT_USER, CHAT_ASSISTANT = "<|user|>", "<|assistant|>"
 
 
@@ -281,6 +285,11 @@ def oracle_vllm(script, labels: dict, log: Path | None = None) -> types.ModuleTy
             return Tokenizer()
 
         def generate(self, prompts, params):
+            # The generator's two paths: greedy (temperature 0) passes no seed; sampled passes the seed with the
+            # requests, and a sampled answer differs by seed in its wording (SAMPLE_MARK), never in its correctness.
+            sampled = params.temperature > 0
+            assert (params.seed is not None) == sampled, "a sampled request without a seed, or a greedy one with one"
+            mark = SAMPLE_MARK.format(seed=params.seed) if sampled else ""
             counts = {"math": 0, "mc": 0}
             outs = []
             for prompt in prompts:
@@ -293,7 +302,7 @@ def oracle_vllm(script, labels: dict, log: Path | None = None) -> types.ModuleTy
                 else:
                     raise AssertionError("a prompt that is neither the math nor the letter prompt")
                 counts[kind] += 1
-                completion = SimpleNamespace(text=oracle_answer(kind, text, labels[text], self.generation))
+                completion = SimpleNamespace(text=mark + oracle_answer(kind, text, labels[text], self.generation))
                 outs.append(SimpleNamespace(outputs=[completion]))
             if log is not None:
                 with open(log, "a", encoding="utf-8") as f:

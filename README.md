@@ -55,6 +55,13 @@ work as in 0.2.0, apart from the generator hash below.
   failure report, one GPU job), `gsm8k_build_targeted_train_set` (a training mix weighted towards the weakest
   groups), `gsm8k_update_lora` (a LoRA update merged into full weights), `gsm8k_use_chain_head` (the round's base: the
   keeper's chain head) and `gsm8k_empty_replay`. `gsm8k_smoke` takes the profile `lora_smoke`.
+- **Sampled round decoding.** Every campaign round deploys sampled decoding, a pack constant (`stages.ROUND_DECODING`,
+  owner decision): the 0.1.0 sampler (temperature 0.7, top_p 1.0, at most 1,024 new tokens) with four seeds (11, 12,
+  13, 14), four samples per item, vLLM's default batching. The project pipeline keeps 0.2.0's greedy default. Create
+  a campaign with `gatedtrain campaign create --deployment FILE`, FILE holding what the new console script
+  `gatedtrain-pack-text-gsm8k-deployment` prints, so that the person confirms the mode and the keeper pins it from
+  round 1 on (see [Campaign rounds](#campaign-rounds)). `gsm8k_find_weaknesses` draws its dev answers with the same
+  sampler and the first seed.
 - **Regression sets.** Pointers only (`scenario.REGRESSION_SETS`, default `mmlu-test-mc4`), the converter
   `gatedtrain-pack-text-gsm8k-regression` and the scorer `mc_letter` (see [Regression sets](#regression-sets)). A
   converted multiple-choice item starts with the line `[gatedtrain-mc4]`, which makes the batch generator use its
@@ -75,29 +82,44 @@ work as in 0.2.0, apart from the generator hash below.
 
 Known limits of this release:
 
-- **A campaign's default sets do not fit the keeper's evaluation time limit under greedy decoding.** The keeper runs
-  one inference container per arm over the whole set and stops it after the batch generator's limit of 1,200 s
-  (gatedtrain AN-25; the driver's wait for an evaluation caps the limit, so the pack cannot raise it). Greedy
-  decoding runs one request at a time (`max_num_seqs=1`, `enforce_eager`, 1,024 new tokens) and every item twice
-  (the registered seed and the keeper's AN-26 control pass). Measured: two such passes over 399 GSM8K training items
-  took 17 min 42 s with the base model on a 24 GB GPU (RTX 4090 class), about 1.33 s per generation (see
-  [Decoding](#decoding)). Derived from that pace: 1,200 s fits about 450 items per arm at zero margin; a campaign at
-  the default round MDE 0.05 seals 1,595 items per set (S, C and the regression set alike), about 3.5 times over,
-  so every sealed evaluation would run out and crash, which spends its alpha. Until a keeper or pack decision is
-  made, a GPU campaign on this pack must use smaller sets, for example `campaign create --round-mde 0.10
-  --regression-margin 0.10`: 399 items per set (gatedtrain's sizing), derived about 1,060 s per arm, a margin of
-  about 13 %. That is a weaker guarantee: the round and closing tests are sized to detect gains of 10 points, and
-  the regression set allows a drop of up to 10 points. The target file may still be larger than the minimum (the
-  rows beyond the sealed sets are released for training; the targeted training set needs at least 2,690 training
-  rows after the dev split). The alternatives are open owner decisions, not taken here: change the keeper's limit or
-  design (for example several containers per arm), sampled decoding for campaigns, or a faster deterministic
-  decoding. The speed of the multiple-choice letter prompt and of a merged LoRA model is unmeasured and may differ
-  from the probe's.
+- **What a sampled score is.** Each arm's score is the mean over four samples per item at temperature 0.7, an
+  estimate of the expected score under this sampler as the keeper's vLLM runs it. It is not a greedy score and must
+  not be compared with one (the 0.2.0 greedy default, the G2 and G3 greedy numbers below). It is not bitwise
+  reproducible: vLLM batches the requests, so a rerun with the same seeds draws another sample of the same quantity,
+  and no determinism check applies (gatedtrain's AN-26 control seed is for greedy decoding only). The interval includes
+  this sampling noise, because each item's score already contains it. A baseline arm is scored once and reused by
+  every round on the same head, so it is one frozen draw.
+- **Evaluation time.** The keeper runs one inference container per arm over the whole set and stops it at the batch
+  generator's limit of 1,200 s (gatedtrain AN-25; the driver's wait caps the limit, so the pack cannot raise it).
+  Measured (G2 probe, base Qwen3-0.6B, one 24 GB GPU, the keeper's container flags): 0.0274 s per sampled generation
+  (four seeds over 200 items, 0.021-0.034 s per pass) and 17-19 s of container start-up. Derived, extrapolated from
+  200 items: an arm of 1,595 items (the default round MDE 0.05) runs 1,595 x 4 x 0.0274 s, about 175 s, plus about
+  19 s start-up: about 194 s, a sixth of the limit. A trained model's pace under sampled decoding, and the letter
+  prompt under sampling, are not measured.
+- **Greedy campaigns are limited to small sets.** The earlier notes of this release candidate advised greedy campaigns
+  with `--round-mde 0.10 --regression-margin 0.10` (399 items per set, derived to fit with a 13 % margin); that
+  advice was wrong. Greedy decoding runs one request at a time and every item twice (the registered seed and AN-26's
+  control pass): at G2's measured pace in the keeper's container (about 1.50 s per generation, base model) 399 items
+  need about 1,217 s, over the limit. In the G3 dry run (greedy, a same-user private keeper, 277 items per set) a
+  trained, merged float32 candidate ran about 1.8 s per generation (measured, start-up included): its arms took
+  972-1,058 s, and the closing regression arm was stopped at 1,211 s while another process used the GPU. A campaign
+  with a greedy deployment (this pack's rounds never register one) should keep to about 200 items per set.
+- **GPU hours per round** (derived from G2 and G3, not measured for a sampled campaign): the S and R candidate arms
+  about 0.11, the dev job about 0.02 (the stage budgets 0.06), the LoRA smoke 0.07 and the LoRA update 0.56 (both
+  measured in G3): about 0.73-0.76 GPU hours a round; round 1 adds the S and R baseline arms (about 0.11), the closing
+  test the C arms and the final R arm (about 0.16). Pass your own estimates with `campaign create --round-gpu-hours`
+  and `--closing-gpu-hours`. For comparison, measured in G3 under greedy decoding at 277 items per set: round 1 used
+  1.77 GPU hours (driver 0.81, keeper 0.96), the close 0.82.
+- **Dev-set target selection** (G2 findings, not changed): a group's deficit is the dev accuracy minus the Wilson
+  lower bound of the group's accuracy, so smaller groups (wider intervals) can rank above weaker large ones (G2:
+  `answer_magnitude=ge1000`, 53 rows at 0.585, above `question_len_bucket=long`, 93 rows at 0.559), and ties go by key
+  order (`n_numbers=ge5` over `question_len_bucket=long`, same counts). The targets are still among the weaker groups.
 - A round trains without replay: replay from the regression sets is not wired (the round gets the empty replay
   record).
-- The campaign path is not yet run on a GPU: LoRA training with TRL GRPO and colocated vLLM, the merge on the real
-  model, the keeper's inference on a merged model and a whole campaign are tested on the CPU only, with fake
-  containers and a fake vLLM. A GPU smoke of the LoRA path comes first.
+- A sampled campaign is not yet run on a GPU. The campaign path ran once on a GPU in the G3 dry run (greedy decoding,
+  a same-user private keeper, 277 items per set, one accepted round: LoRA smoke and update, the merge, the keeper's
+  inference on the merged model, the close); the sampled path is tested on the CPU only, with fake containers and a
+  fake vLLM.
 - The LoRA settings (rank 16, alpha 32, all seven projections, learning rate 5e-5) are not measured: common practice
   as the author recalls it, not tuned for this task.
 - A merged candidate is written in float32, like the full-parameter cut: about 2.4 GB per round for Qwen3-0.6B
@@ -198,7 +220,7 @@ What the pack registers with gatedtrain:
 | Entry point group | Name | Object |
 |---|---|---|
 | `gatedtrain.scenarios` | `text-gsm8k` | `scenario.py` `SCENARIO`: the batch generator `text_gsm8k_vllm`, the scorer `gsm8k_answer`, `pipeline.yaml`; `ROUND_PIPELINE` names `campaign-round.yaml` |
-| `gatedtrain.stages` | `gsm8k_profile_data`, `gsm8k_choose_task_and_base`, `gsm8k_build_train_set`, `gsm8k_write_recipe`, `gsm8k_smoke`, `gsm8k_train`; for self-rewriting campaigns `gsm8k_split_dev` (a dev set for error analysis, kept out of training) and `gsm8k_find_weaknesses` (the dev-set failure report, one GPU job) and `gsm8k_build_targeted_train_set` (the round's training mix: target-group rows up to a capped share (default 40 %, at most 50 %, replay rows in a target group included), the rest, replay rows up to 10 %, no repeated row) and `gsm8k_update_lora` (the LoRA update: the recipe's GRPO run with a LoRA adapter, profile `lora_full` or `lora_smoke`; the job merges the adapter into the base weights and the candidate is the merged full-weights directory, the adapter stays in the job output; not yet run on a GPU) and `gsm8k_use_chain_head` (a campaign round's base: the keeper's chain head, see [Campaign rounds](#campaign-rounds)) and `gsm8k_empty_replay` (the round's empty replay record); `gsm8k_smoke` takes `profile` `smoke` (default) or `lora_smoke` | `stages.py` |
+| `gatedtrain.stages` | `gsm8k_profile_data`, `gsm8k_choose_task_and_base`, `gsm8k_build_train_set`, `gsm8k_write_recipe`, `gsm8k_smoke`, `gsm8k_train`; for self-rewriting campaigns `gsm8k_split_dev` (a dev set for error analysis, kept out of training) and `gsm8k_find_weaknesses` (the dev-set failure report, one GPU job) and `gsm8k_build_targeted_train_set` (the round's training mix: target-group rows up to a capped share (default 40 %, at most 50 %, replay rows in a target group included), the rest, replay rows up to 10 %, no repeated row) and `gsm8k_update_lora` (the LoRA update: the recipe's GRPO run with a LoRA adapter, profile `lora_full` or `lora_smoke`; the job merges the adapter into the base weights and the candidate is the merged full-weights directory, the adapter stays in the job output; run once on a GPU, in the G3 dry run) and `gsm8k_use_chain_head` (a campaign round's base: the keeper's chain head, see [Campaign rounds](#campaign-rounds)) and `gsm8k_empty_replay` (the round's empty replay record); `gsm8k_smoke` takes `profile` `smoke` (default) or `lora_smoke` | `stages.py` |
 | `gatedtrain.adapters` | `text-gsm8k-grpo` | `adapter.py` `PLUGIN`: the training job's trainer row and the evaluator row |
 | console script | `gatedtrain-pack-text-gsm8k-data` | `data.py`: GSM8K rows to the intake format |
 | console script | `gatedtrain-pack-text-gsm8k-regression` | `regression.py`: a multiple-choice source to a regression set's intake format, see [Regression sets](#regression-sets) |
@@ -369,10 +391,11 @@ container.
 
 ## Campaign rounds
 
-`campaign-round.yaml` is the pipeline of one round project of a gatedtrain self-rewriting campaign. It is not yet run on
-a GPU. A round project is made directly inside the campaign's directory, with the campaign's keeper, and opened as a
-round with `gatedtrain campaign round-open`; put the round number in its goal (two round projects made in the same
-second with the same goal, data and pipeline would get the same id). Copy the file, set `image`, `runtime_dir` and
+`campaign-round.yaml` is the pipeline of one round project of a gatedtrain self-rewriting campaign. It ran once on a
+GPU under greedy decoding (the G3 dry run); under its sampled round decoding it is not yet run on a GPU. A round
+project is made directly inside the campaign's directory, with the campaign's keeper, and opened as a round with
+`gatedtrain campaign round-open`; put the round number in its goal (two round projects made in the same second with
+the same goal, data and pipeline would get the same id). Copy the file, set `image`, `runtime_dir` and
 `python_dir` of `find_weaknesses`, `smoke` and `update_lora` (the values of the [pipeline params](#the-pipeline-params))
 and pass the copy to `gatedtrain project create --pipeline <copy> --keeper <socket>`.
 
@@ -418,7 +441,9 @@ runs after `preregister`.
   The keeper refuses a round whose sampler or seeds differ from the pinned deployment (AN-8). `use_chain_head` reads
   the campaign's signed confirmation from the campaign's `records.jsonl` and refuses, before it copies anything, a
   confirmed deployment other than the round decoding; without `--deployment` the confirmation says the mode is not
-  pinned until round 1, and round 1's registration pins the round decoding.
+  pinned until round 1, and round 1's registration pins the round decoding. What a sampled score estimates, the arm
+  time (about 194 s for 1,595 items, derived) and the GPU hours per round are in the known limits of
+  [Changes in 0.3.0](#changes-in-030).
 - **Dev answers.** `find_weaknesses` generates the dev answers with the round's sampler and the first of its seeds
   (11), with vLLM's default batching, so the error analysis sees the decoder of the sealed tests; the failure report
   records the decoding mode, the sampler and the seed. Measured in the G2 probe (base model, one 24 GB GPU): 0.0274 s
@@ -435,9 +460,11 @@ runs after `preregister`.
 - **Tested on the CPU only.** `tests/test_e2e_campaign_fake.py` runs a three-round campaign through gatedtrain's
   command line and a real (same-user) keeper process: create with a converted multiple-choice regression set,
   confirm, approve, round 1 accepted, rounds 2 and 3 (both on round 1's candidate) better on the target but
-  regressing on the regression set and not accepted, close, verify.
+  regressing on the regression set and not accepted, close, verify. It creates the campaign with the pack's
+  deployment file and checks that the confirmation names the sampled decoding, that every round registers it, and
+  that the keeper refuses a round 1 registration with the greedy deployment.
   The containers, the training jobs and vLLM are fakes there (the test's docstring lists what is real and what is
-  not); no campaign has run on a GPU.
+  not); no sampled campaign has run on a GPU.
 
 Rules: TXT-6 (the campaign round's dev split, failure report and chain-head base), TXT-7 (training mix and replay).
 

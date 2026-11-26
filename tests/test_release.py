@@ -51,28 +51,57 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("until then", (REPO / ".github" / "workflows" / "test.yml").read_text())
 
     def test_evaluation_time_limit_is_a_known_limit(self):
-        """Greedy decoding runs one request at a time; the keeper's batch limit per arm (1,200 s) fits about 450 items
-        at the measured pace, and a campaign's default sets (1,595 items) do not fit. The release notes, the round
-        pipeline's header and the converter say so, with the smaller-set option and the open owner decisions."""
-        from gatedtrain_pack_text_gsm8k import scenario
+        """Campaign rounds decode sampled (ROUND_DECODING): a default set of 1,595 items under four seeds fits the
+        keeper's 1,200 s per-arm limit about six times over at the G2 pace. The release notes and the round pipeline's
+        header state the mode and its estimand, the arithmetic (measured versus derived), how to create the campaign
+        with the pack's deployment file, that the earlier greedy advice of 399 items per set was wrong, and G3's
+        greedy pace of a trained model."""
+        from gatedtrain_pack_text_gsm8k import scenario, stages
         self.assertEqual(scenario.TIME_LIMIT_S, 1200)
-        pace = (17 * 60 + 42) / (2 * 399)                   # measured: two greedy passes over 399 items
-        self.assertEqual(int(scenario.TIME_LIMIT_S / (2 * pace)), 450)
-        self.assertAlmostEqual(1595 / (scenario.TIME_LIMIT_S / (2 * pace)), 3.5, delta=0.1)
-        self.assertLess(2 * 399 * pace, scenario.TIME_LIMIT_S * 0.9)        # 399 items: more than 10 % margin
+        self.assertEqual(stages.ROUND_DECODING, "sampled")
+        # measured in G2 (base model, keeper container flags): 0.0274 s per sampled generation over 200 items, 17-19 s
+        # from the container's start to the engine being ready
+        pace, startup = stages.DEV_SAMPLED_S_PER_GENERATION, 19
+        arm = 1595 * len(stages.ROUND_SEEDS) * pace                         # derived, extrapolated from 200 items
+        self.assertEqual((round(arm), round(arm + startup)), (175, 194))
+        self.assertLess(6 * (arm + startup), scenario.TIME_LIMIT_S)
+        # greedy, two passes (the registered seed and AN-26's control seed) at G2's keeper-container pace 1.499 s,
+        # with start-up and teardown: the 399-item advice of the earlier notes runs over the limit
+        greedy_399 = 2 * 399 * 1.499 + startup + 2
+        self.assertEqual(round(greedy_399), 1217)
+        self.assertGreater(greedy_399, scenario.TIME_LIMIT_S)
+        # G3: a trained, merged float32 model ran about 1.8 s per greedy generation; 200 items per set keep a 30 %
+        # margin, 277 (G3's sets) do not
+        self.assertLess(2 * 200 * 1.8 + startup, scenario.TIME_LIMIT_S / 1.3)
+        self.assertGreater(2 * 277 * 1.8 + startup, scenario.TIME_LIMIT_S / 1.3)
         flat = flat_readme()
         notes = flat[flat.index(f"## Changes in {VERSION}"):]
         notes = notes[:notes.index("## ", 3)]
-        for words in ("1,200 s", "AN-25", "about 1.33 s", "17 min 42 s", "about 450 items", "1,595", "3.5",
-                      "--round-mde 0.10 --regression-margin 0.10", "399 items per set", "measured", "derived",
-                      "sampled decoding", "open owner decisions", "letter prompt", "merged", "unmeasured"):
+        for words in ("1,200 s", "AN-25", "sampled decoding", "temperature 0.7", "four seeds", "0.0274 s", "1,595",
+                      "about 175 s", "about 194 s", "200 items", "extrapolated", "expected score",
+                      "not bitwise reproducible", "AN-26", "about 1,217 s", "wrong", "about 1.8 s",
+                      "about 200 items per set", "0.73", "measured", "derived", "--deployment",
+                      "gatedtrain-pack-text-gsm8k-deployment", "letter prompt", "not measured"):
             with self.subTest(words=words):
                 self.assertIn(words, notes)
+        self.assertNotIn("about 1,060 s", notes)                            # the wrong derivation is gone
         header = (REPO / "src" / "gatedtrain_pack_text_gsm8k" / "campaign-round.yaml").read_text()
-        header = " ".join(line.lstrip("# ") for line in header.splitlines() if line.startswith("#"))
-        for words in ("1,200 s", "1,595", "--round-mde 0.10 --regression-margin 0.10", "README"):
+        header = " ".join(" ".join(line.lstrip("# ") for line in header.splitlines() if line.startswith("#")).split())
+        for words in ("1,200 s", "1,595", "sampled decoding", "expected score", "--deployment",
+                      "gatedtrain-pack-text-gsm8k-deployment", "about 194 s", "about 1,217 s", "README"):
             with self.subTest(header=words):
                 self.assertIn(words, header)
+        self.assertNotIn("--round-mde 0.10 --regression-margin 0.10", header)
+
+    def test_dev_group_ranking_is_a_known_limit(self):
+        """G2 findings A1 and A2 on the target selection: the deficit (dev mean minus the Wilson lower bound) ranks a
+        small group above a weaker large one, and ties go by key order. Recorded as known limits, not changed."""
+        flat = flat_readme()
+        notes = flat[flat.index(f"## Changes in {VERSION}"):]
+        notes = notes[:notes.index("## ", 3)]
+        for words in ("Wilson lower bound", "smaller groups", "ties", "key order", "not changed"):
+            with self.subTest(words=words):
+                self.assertIn(words, notes)
 
     def test_converter_min_rows_is_the_plan_at_margin_0_05(self):
         """MIN_ROWS is the regression plan's row count at the default margin 0.05 (gatedtrain's own sizing); its
@@ -97,7 +126,7 @@ class ReleaseTests(unittest.TestCase):
                 "gatedtrain 0.8", "campaign-round.yaml", "gsm8k_split_dev", "gsm8k_find_weaknesses",
                 "gsm8k_build_targeted_train_set", "gsm8k_update_lora", "gsm8k_use_chain_head", "gsm8k_empty_replay",
                 "lora_smoke", "REGRESSION_SETS", "gatedtrain-pack-text-gsm8k-regression", "mc_letter",
-                "[gatedtrain-mc4]",
+                "[gatedtrain-mc4]", "ROUND_DECODING", "gatedtrain-pack-text-gsm8k-deployment",
                 # what changes for an existing user
                 "generator hash differs from the 0.1.0 and the 0.2.0 generators", "peft", "rebuild",
                 "--start-model", "exactly the six deployable files",
