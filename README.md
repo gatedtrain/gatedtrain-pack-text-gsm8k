@@ -1,6 +1,6 @@
 # gatedtrain-pack-text-gsm8k
 
-A scenario pack for [gatedtrain](https://github.com/gatedtrain/gatedtrain) (`gatedtrain>=0.7.1,<0.8`): it teaches a small
+A scenario pack for [gatedtrain](https://github.com/gatedtrain/gatedtrain) (`gatedtrain>=0.8,<0.9`): it teaches a small
 language model grade-school math and lets gatedtrain decide, by a rule fixed before training, whether the trained
 model really is better.
 
@@ -214,7 +214,7 @@ About 0.64 GPU hours in all (training 0.51 h). Your numbers will differ with oth
 ## What you need
 
 - Linux x86_64, one NVIDIA GPU, a CUDA 13.0 driver; CPython 3.12 for both venvs.
-- gatedtrain 0.7 with a keeper and rootless Docker for the owner and the keeper (see gatedtrain's
+- gatedtrain 0.8 with a keeper and rootless Docker for the owner and the keeper (see gatedtrain's
   [Quickstart without sudo](https://github.com/gatedtrain/gatedtrain/blob/main/docs/sudo-free-quickstart.md) and
   [AI-native projects](https://github.com/gatedtrain/gatedtrain/blob/main/docs/ai-native.md) guides; `gatedtrain setup
   check` lists what the host must provide).
@@ -237,7 +237,7 @@ The pack is not on PyPI. Install it from this repository at a release tag, into 
 run, as the owner:
 
 ```sh
-pip install "gatedtrain-pack-text-gsm8k @ git+https://github.com/gatedtrain/gatedtrain-pack-text-gsm8k@v0.3.0"
+pip install "gatedtrain-pack-text-gsm8k @ git+https://github.com/gatedtrain/gatedtrain-pack-text-gsm8k@v0.4.0"
 ```
 
 The keeper's own environment needs the same pack at the same version (see "The keeper's environment" below).
@@ -353,7 +353,7 @@ separate-user mode root installs it from this repository at the same tag as the 
 
 ```sh
 sudo /opt/gatedtrain-keeper/venv/bin/pip install --no-cache-dir \
-    "gatedtrain-pack-text-gsm8k @ git+https://github.com/gatedtrain/gatedtrain-pack-text-gsm8k@v0.3.0"
+    "gatedtrain-pack-text-gsm8k @ git+https://github.com/gatedtrain/gatedtrain-pack-text-gsm8k@v0.4.0"
 ```
 
 Restart the keeper after installing or upgrading the pack.

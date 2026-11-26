@@ -123,7 +123,7 @@ class EvalRequirementsTest(unittest.TestCase):
 
     def test_pack_dependencies_unchanged(self):
         self.assertEqual(tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["dependencies"],
-                         ["gatedtrain>=0.7.1,<0.8"])
+                         ["gatedtrain>=0.8,<0.9"])
 
     def test_pack_version_is_one_value(self):
         """`__version__` and the project version are the same release (the README and the tag name it)."""
@@ -153,7 +153,7 @@ class ReadmeTest(unittest.TestCase):
         """The README names the gatedtrain release the pack needs and the two keeper modes, so a result is described
         with the mode that produced it (engineering rule 7)."""
         flat = " ".join(self.text.split())
-        self.assertIn("`gatedtrain>=0.7.1,<0.8`", flat)
+        self.assertIn("`gatedtrain>=0.8,<0.9`", flat.split("## ")[0])
         for needle in ("Changes in 0.3.0", "same-user", "separate-user", "docs/sudo-free-quickstart.md"):
             self.assertIn(needle, flat)
 
