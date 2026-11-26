@@ -37,6 +37,10 @@
 #                                                     owner's rootless Docker daemon
 #   find_weaknesses, smoke, update_lora .runtime_dir  the runtime directory holding the owner-built `.venv`
 #   find_weaknesses, smoke, update_lora .python_dir   the directory of uv-managed interpreters the venv was made from
+#
+# Optional, as in pipeline.yaml: `cuda_arch` on find_weaknesses, smoke and update_lora (the GPU's compute capability,
+# such as "8.9"; it becomes the job's TORCH_CUDA_ARCH_LIST, none when left out) and `memory_limit_gb` on smoke only (a
+# bound lower than the owner's host-file `gpu_mem_limit_gb`; a higher value is refused).
 name: text-gsm8k-campaign-round
 stages:
   - {name: intake_seal, stage: intake_seal}

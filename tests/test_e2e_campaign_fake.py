@@ -27,7 +27,8 @@ and `merged/` with placeholder bytes); inside the generator, `vllm` is `_pack_fa
 follow a fixed rule by the model's lineage (`_pack_fakes` ORACLE): model_0 (generation 0), round 1's candidate
 (generation 1: better on S, slightly better on R) and round 2's candidate (generation 2: better on S than round 1's,
 much worse on R). The keeper's eval venv and the training runtime are stand-in files; `nvidia-smi` and `docker` are
-trip wires.
+trip wires. As in `test_e2e_fake.py`, the runtime directory is the host file's `[packs.text-gsm8k] runtime_dir` and the
+eval interpreter the keeper's `--eval-python`: neither deprecated variable is set, so stderr stays empty.
 
 Decoding: the keeper pins the sampled deployment at create; every round registers it (the keeper's stored
 registration is checked), the keeper's arms and the dev jobs run the generator's sampled path (one pass per seed, the
@@ -60,7 +61,7 @@ import yaml
 from gatedtrain.ext import launch
 from gatedtrain.testing.fake_runtime import FakeRuntime
 
-from gatedtrain_pack_text_gsm8k import generate_vllm, job, regression, scenario, stages
+from gatedtrain_pack_text_gsm8k import adapter, generate_vllm, job, regression, scenario, stages
 from _pack_fakes import SAMPLE_MARK, SIX, model_generation
 from fake_cli import GENERATOR_LOG_ENV, LABELS_ENV
 from test_e2e_fake import SRC_ENV, TREE, TRIPWIRE, WRAPPER, base_env, gatedtrain_src, load_keeper_harness
@@ -146,7 +147,7 @@ class CampaignEndToEndTest(unittest.TestCase):
         self.eval_python = self.eval_tree / "venv" / "bin" / "python"
         self.eval_python.write_text("fake eval interpreter")
         host_file = self.tmp / "host.toml"
-        host_file.write_text("rootless = true\n")
+        host_file.write_text(f'rootless = true\n[packs.{adapter.PACK}]\nruntime_dir = "{self.runtime}"\n')
         self.fake, self.keeper_fake = self.tmp / "fake-backend", self.tmp / "fake-keeper"
         self.fake.mkdir()
         self.keeper_fake.mkdir()
@@ -170,13 +171,11 @@ class CampaignEndToEndTest(unittest.TestCase):
         self.gen_log = self.tmp / "generator-log.jsonl"
 
         path = f"{tripwire}{os.pathsep}{os.environ.get('PATH', os.defpath)}"
-        common = {SRC_ENV: str(src), "PATH": path, scenario.EVAL_PYTHON_ENV: str(self.eval_python),
-                  LABELS_ENV: str(self.labels), GENERATOR_LOG_ENV: str(self.gen_log)}
+        common = {SRC_ENV: str(src), "PATH": path, LABELS_ENV: str(self.labels), GENERATOR_LOG_ENV: str(self.gen_log)}
         env = base_env()
         env.update(common)
         env.update({launch.ENV_HOST_WORK: str(self.work), launch.ENV_OUTPUT_ROOT: str(self.out_root),
-                    launch.ENV_HOST_CONFIG: str(host_file), "GATEDTRAIN_TEST_BACKEND_RUNTIME": f"fake:{self.fake}",
-                    "GATEDTRAIN_PACK_TEXT_GSM8K_RUNTIME": str(self.runtime)})
+                    launch.ENV_HOST_CONFIG: str(host_file), "GATEDTRAIN_TEST_BACKEND_RUNTIME": f"fake:{self.fake}"})
         self.env = env
         self.outputs: list[str] = []
         self._n = 0
@@ -195,7 +194,7 @@ class CampaignEndToEndTest(unittest.TestCase):
         self.kp = keeper_mod.KeeperProcess(
             env={**common, "GATEDTRAIN_TEST_KEEPER_RUNTIME": f"fake:{KEEPER_IMAGE}:{self.keeper_fake}"},
             args=["--inference-image", KEEPER_IMAGE, "--docker-host", f"unix://{sock_dir / 'docker.sock'}",
-                  "--eval-tree", str(self.eval_tree)])
+                  "--eval-tree", str(self.eval_tree), "--eval-python", str(self.eval_python)])
         self.kp.__enter__()
         self.addCleanup(self.kp.__exit__, None, None, None)
         self.addCleanup(self.assert_no_tripwire)
@@ -432,9 +431,11 @@ class CampaignEndToEndTest(unittest.TestCase):
         self.assertEqual(self.status(croot)["state"], "closed")
 
         # verify: every round project found and verified. The keeper runs as the test user, so the report states the
-        # same-user guarantee and the exit is 1 for that reason alone (gatedtrain's `campaign_exit_ok`).
+        # same-user guarantee of gatedtrain 0.7 and later (AN-27: the procedure was followed, the data not sealed) and
+        # the exit is 1 for that reason alone (gatedtrain's `campaign_exit_ok`).
         from gatedtrain.ainative import signing
-        from gatedtrain.ainative.keeper import texts
+        from gatedtrain.ainative.keeper import modes, texts
+        from gatedtrain.ainative.verify import SAME_USER_RECORDS
         from gatedtrain.ainative.verify_campaign import campaign_exit_ok
         pem = self.kp.client.call("hello", None, {})["public_pem"].encode("ascii")
         fp = signing.fingerprint(signing.load_public_pem(pem))
@@ -443,9 +444,16 @@ class CampaignEndToEndTest(unittest.TestCase):
         self.assertEqual(doc["problems"], [])
         self.assertEqual((out["anchor"], out["headline"], out["rounds"]), ("fingerprint", "PASS", 3))
         self.assertEqual((out["projects_verified"], out["projects_not_found"]), ([1, 2, 3], []))
-        self.assertEqual(out["report_guarantees"], [texts.KEEPER_SAME_USER_GUARANTEE])
+        self.assertEqual(out["report_guarantees"], [texts.KEEPER_OWNER_RUN_GUARANTEE])
+        # gatedtrain 0.8 reads the mode from every signed record as well (the effective mode, the receipts' modes, each
+        # round project's warning): all of them state same-user and nothing else, so with every mode statement
+        # separate-user instead the same output would exit 0.
+        self.assertEqual(out["effective_mode"], modes.SAME_USER)
+        self.assertEqual(out["round_warnings"], [{"round": r, "warnings": [SAME_USER_RECORDS]} for r in (1, 2, 3)])
         self.assertFalse(campaign_exit_ok(out))
-        self.assertTrue(campaign_exit_ok({**out, "report_guarantees": [texts.KEEPER_GUARANTEE]}))
+        self.assertTrue(campaign_exit_ok({**out, "report_guarantees": [texts.KEEPER_GUARANTEE],
+                                          "effective_mode": modes.SEPARATE_USER, "round_warnings": [],
+                                          "receipt_modes": [modes.SEPARATE_USER]}))
         doc = self.cli("campaign", "verify", str(croot), "--keeper", str(self.kp.socket), expect=EXIT_NOT_PASS)
         self.assertEqual(doc["problems"], [])
 

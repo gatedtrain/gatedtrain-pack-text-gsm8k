@@ -28,7 +28,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from gatedtrain.ainative.batch import PREDICTIONS, read_predictions, sampler_doc
+from gatedtrain.ainative.batch import DEFAULT_TIME_LIMIT_S, PREDICTIONS, read_predictions, sampler_doc
 from gatedtrain.ainative.project import ArtifactRef
 from gatedtrain.ainative.stage import Proposal, StageContext
 from gatedtrain.ainative.trust_stages import SCHEMA_DEPLOYMENT, SCHEMA_MODEL_REF, SCHEMA_TRAIN_PART
@@ -106,15 +106,15 @@ TARGETS_K = 2
 # - derived: one pass over DEV_CAP items takes 49 + 500 x 0.0274, about 63 s (the pace extrapolated from 200 items);
 # - the estimate is DEV_GPU_MARGIN times that, rounded up to 0.01 h: a trained model answers longer (G3: a merged
 #   candidate ran about 1.4 to 1.5 times the base model's greedy pace) and the pace varies by item set and pass.
-# The time limit stays the plan's batch limit, the keeper's own limit for one generator container
-# (scenario.TIME_LIMIT_S, a test ties the two; not imported, so that loading the stages does not depend on the
-# eval-python setting scenario reads): about 19 times the derived time, so a reduction would gain nothing but a
-# failed job on a slow host. A dev job that runs out is a failed job that spends no alpha and is run again.
+# The time limit stays the plan's batch limit, the keeper's own limit for one generator container: gatedtrain's
+# `DEFAULT_TIME_LIMIT_S`, imported as scenario.TIME_LIMIT_S is (a test ties the two): about 19 times the derived time,
+# so a reduction would gain nothing but a failed job on a slow host. A dev job that runs out is a failed job that
+# spends no alpha and is run again.
 DEV_SAMPLED_S_PER_GENERATION = 0.0274
 DEV_JOB_STARTUP_S = 49
 DEV_GPU_MARGIN = 3
 DEV_GPU_HOURS = math.ceil(DEV_GPU_MARGIN * (DEV_JOB_STARTUP_S + DEV_CAP * DEV_SAMPLED_S_PER_GENERATION) / 36) / 100
-DEV_TIME_LIMIT_S = 1200
+DEV_TIME_LIMIT_S = DEFAULT_TIME_LIMIT_S
 DEV_INPUTS_DIR = "dev-inputs"
 CODE_FILES = ("generate_vllm.py", "answer.py", "groups.py", "weakness.py")
 # The targeted training set (TXT-7).
@@ -1389,14 +1389,16 @@ class UpdateLora(_JobStage):
     file set in the keeper's form (`model_files_sha256`)}`.
 
     The param `profile` is `lora_full` (default) or `lora_smoke` (job.py PROFILES; the same steps as the recipe's full
-    and smoke profiles). The base comes only from the `base` input, never from a param. Not run on a GPU yet: TRL GRPO
-    with a PEFT model on colocated vLLM is the task G1's first run (train_grpo.py, the LoRA comment)."""
+    and smoke profiles). The base comes only from the `base` input, never from a param. As for `gsm8k_train`, the
+    optional `cuda_arch` sets the job's `TORCH_CUDA_ARCH_LIST`, and the smoke record's memory bound must still be one
+    the owner's host file allows. Not run on a GPU yet: TRL GRPO with a PEFT model on colocated vLLM is the task G1's
+    first run (train_grpo.py, the LoRA comment)."""
 
     name = "gsm8k_update_lora"
     inputs = {"base": SCHEMA_MODEL_REF, "train_set": SCHEMA_TRAIN_SET, "recipe": SCHEMA_RECIPE,
               "smoke": SCHEMA_SMOKE}
     outputs = {"model": SCHEMA_MODEL_REF}
-    params = _JobStage.params | {"profile"}
+    params = (_JobStage.params - {"memory_limit_gb"}) | {"profile"}     # as Train: the memory bound is the smoke's
     trains = True
     PROFILE = "lora_full"
     RULE = "TXT-3"
@@ -1611,11 +1613,13 @@ class FindWeaknesses(_JobStage):
     (`weakness.select_targets`, `min_support` 20, `k` 2). A rerun on another GPU or vLLM build may still differ, so
     the report records the job and the hash of its predictions file, and `check` recomputes the report from that
     file. The report holds the group table, the targets, counts, the seed and sampler, and the hashes of its inputs
-    and code, and the decoding mode: no item text and no model output."""
+    and code, and the decoding mode: no item text and no model output. The optional `cuda_arch` sets the job's
+    `TORCH_CUDA_ARCH_LIST`, as for the training stages."""
 
     name = "gsm8k_find_weaknesses"
     inputs = {"base": SCHEMA_MODEL_REF, "dev_set": SCHEMA_DEV_SET}
     outputs = {"failure_report": SCHEMA_FAILURE_REPORT}
+    params = _JobStage.params - {"memory_limit_gb"}          # a generation job: the smoke memory bound does not apply
     trains = False
     gpu_hours_est = DEV_GPU_HOURS
     RULE = "TXT-6"
@@ -1653,7 +1657,7 @@ class FindWeaknesses(_JobStage):
         _write_bytes(inputs / "generate_vllm.py", job_mod.GENERATE_SCRIPT.read_bytes())
         j = job_mod.generate_job(image=p["image"], python_dir=p["python_dir"], inputs_dir=inputs, model_dir=model_dir,
                                  seed=DEV_SEED, gpu_hours_est=self.gpu_hours_est, time_limit_s=DEV_TIME_LIMIT_S,
-                                 runtime_dir=p["runtime_dir"])
+                                 runtime_dir=p["runtime_dir"], cuda_arch=p.get("cuda_arch"))
         j = dataclasses.replace(j, output_dir=str(backend.new_output_dir(j.label, key=j.key())))
         job_id = backend.submit(j)
         status = backend.wait(job_id, poll_s=JOB_POLL_S)

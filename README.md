@@ -48,7 +48,7 @@ The container gets the sealed questions, never their labels; the keeper scores t
 
 A release candidate with the stages of gatedtrain's self-rewriting campaigns. It needs gatedtrain 0.8
 (`gatedtrain>=0.8,<0.9`: campaigns and the keeper's chain head). The project pipeline (`pipeline.yaml`) and its stages
-work as in 0.2.0, apart from the generator hash below.
+work as in 0.3.1, apart from the generator hash below.
 
 - **Campaign rounds.** The round pipeline `campaign-round.yaml` (see [Campaign rounds](#campaign-rounds)) and six new
   stages: `gsm8k_split_dev` (a dev set for error analysis, never trained on), `gsm8k_find_weaknesses` (the dev-set
@@ -61,14 +61,20 @@ work as in 0.2.0, apart from the generator hash below.
   converted multiple-choice item starts with the line `[gatedtrain-mc4]`, which makes the batch generator use its
   letter prompt: a pack-level workaround until the keeper has a per-set prompt. `gatedtrain-pack-text-gsm8k-data`
   refuses a question that starts with that line.
-- **The generator hash differs from the 0.1.0 and the 0.2.0 generators.** `generate_vllm.py` gained the sentinel
+- **The generator hash differs from the 0.1.0 and the 0.2.0 generators** (0.3.0 and 0.3.1 ship the 0.2.0 file
+  unchanged). `generate_vllm.py` gained the sentinel
   branch and a letter prompt measured for answer-tag compliance (see [Regression sets](#regression-sets)). A
   registration names the generator by pack and name only (`base_model` holds `model_ref_sha256`, `scenario_pack` and
   `generator`); the file's content enters through the keeper's signed environment record, whose per-distribution
   `files_sha256` covers the installed pack's files and so changes with this file. This release's file:
   `sha256:9f1dcba99e8505ec2418f2ee909b4caba544cfab5002afd3ab8e8180af6d1d32` (as gatedtrain's `file_sha256` reports it;
-  a test checks that this note names the shipped file's hash). The math prompts are byte for byte those of 0.1.0 and
-  0.2.0 (a test records their hash).
+  a test checks that this note names the shipped file's hash). The math prompts are byte for byte those of 0.1.0 to
+  0.3.1 (a test records their hash).
+- **The campaign stages follow 0.3.1's owner settings.** `gsm8k_find_weaknesses`, `gsm8k_smoke` and `gsm8k_update_lora`
+  take the optional `cuda_arch` (it becomes the job's `TORCH_CUDA_ARCH_LIST`, as for `train`); `memory_limit_gb` stays
+  a `smoke` param; `gsm8k_update_lora`, like `train`, refuses a smoke record whose memory bound the host file's
+  `gpu_mem_limit_gb` no longer allows. The runtime directory of the dev generation job is the host file's
+  `[packs.text-gsm8k] runtime_dir`, and its time limit is gatedtrain's batch generator limit (imported, not copied).
 - **The runtime lock now contains `peft` 0.21.2** (for `gsm8k_update_lora`; no other pin changed). `smoke` and
   `train` refuse a runtime directory whose `uv.lock` is not the pack's, so rebuild every existing training runtime
   venv from the new lock, for full-parameter projects too: copy `runtime/pyproject.toml` and `runtime/uv.lock` again
@@ -417,8 +423,9 @@ GPU under greedy decoding (the G3 dry run); under its sampled round decoding it 
 project is made directly inside the campaign's directory, with the campaign's keeper, and opened as a round with
 `gatedtrain campaign round-open`; put the round number in its goal (two round projects made in the same second with
 the same goal, data and pipeline would get the same id). Copy the file, set `image`, `runtime_dir` and
-`python_dir` of `find_weaknesses`, `smoke` and `update_lora` (the values of the [pipeline params](#the-pipeline-params))
-and pass the copy to `gatedtrain project create --pipeline <copy> --keeper <socket>`.
+`python_dir` of `find_weaknesses`, `smoke` and `update_lora` (the values of the [pipeline params](#the-pipeline-params);
+the optional `cuda_arch` on the three of them and `memory_limit_gb` on `smoke` as there) and pass the copy to
+`gatedtrain project create --pipeline <copy> --keeper <socket>`.
 
 The stages, in order: `intake_seal`, `split_dev`, `use_chain_head`, `preregister`, `find_weaknesses`, `empty_replay`,
 `build_targeted_train_set`, `write_recipe`, `smoke` (profile `lora_smoke`), `update_lora` (profile `lora_full`),
@@ -600,7 +607,7 @@ choices is a separate row. It reads a source of at most 256 MiB, lists at most 1
 given) and writes its output through a temporary file, with the owner's umask.
 
 The sentinel branch and the measured letter prompt changed `generate_vllm.py`, so its hash differs from the 0.1.0 and
-0.2.0 generators (see [Changes in 0.3.0](#changes-in-030)). Nothing in the pack pins the file's hash in code (it is
+0.2.0 generators (see [Changes in 0.4.0](#changes-in-040)). Nothing in the pack pins the file's hash in code (it is
 computed from the file); a test pins the letter prompt's text, so a new text fails until it is measured again. The
 letter prompt runs under either decoding.
 

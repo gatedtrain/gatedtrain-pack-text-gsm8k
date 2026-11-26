@@ -117,6 +117,9 @@ class DeclarationTests(unittest.TestCase):
         self.assertEqual(FindWeaknesses.outputs, {"failure_report": "gatedtrain_pack_text_gsm8k.failure_report"})
         self.assertEqual((FindWeaknesses.needs, FindWeaknesses.trains), (frozenset({"gpu"}), False))
         self.assertEqual(FindWeaknesses.gpu_hours_est, stages.DEV_GPU_HOURS)
+        # The job params as smoke and update_lora, `cuda_arch` included (0.3.1: the GPU architecture is the owner's);
+        # the smoke memory bound does not apply to a generation job.
+        self.assertEqual(FindWeaknesses.params, frozenset({"image", "runtime_dir", "python_dir", "cuda_arch"}))
 
     def test_dev_estimate_covers_sampled_pace(self):
         """The dev generation is one sampled pass over at most DEV_CAP items with vLLM's default batching. Measured in
@@ -239,6 +242,17 @@ class FindWeaknessesTests(WeaknessLayout):
         self.assertEqual(again["failure_report"].sha256, out["failure_report"].sha256)
         plan = FindWeaknesses().plan(self.ctx("find_weaknesses", ctx.inputs, self.params, gpu=True, planning=True))
         self.assertEqual(plan.estimate["gpu_hours"], stages.DEV_GPU_HOURS)
+
+    def test_cuda_arch_is_the_owners_param(self):
+        """`cuda_arch` reaches the dev generation job as `TORCH_CUDA_ARCH_LIST`, as for the training jobs (0.3.1);
+        without it the job exports none."""
+        self.params = {**self.params, "cuda_arch": "9.0"}
+        self.weaknesses(rows_for(200))
+        [spec] = self.gen_specs
+        self.assertEqual(dict(spec.env), {**job.ENV, "TORCH_CUDA_ARCH_LIST": "9.0"})
+        with self.assertRaises(ValueError):
+            job.generate_job(image=IMAGE, python_dir=self.python, inputs_dir=self.tmp, model_dir=self.tmp, seed=11,
+                             gpu_hours_est=0.1, time_limit_s=60, runtime_dir=self.runtime, cuda_arch="89")
 
     def test_failure_report_matches_select_targets(self):
         ctx, out, split = self.weaknesses(rows_for(600))

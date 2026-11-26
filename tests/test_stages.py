@@ -150,6 +150,14 @@ class _Layout(unittest.TestCase):
     def job_ids(self):
         return self.backend._job_ids()
 
+    def owner_file(self, text: str):
+        """Point the host file at a temporary TOML for this test (the owner's `gpu_mem_limit_gb`)."""
+        path = self.tmp / "host.toml"
+        path.write_text(text, encoding="utf-8")
+        p = mock.patch.dict(os.environ, {"GATEDTRAIN_HOST_CONFIG": str(path)})
+        p.start()
+        self.addCleanup(p.stop)
+
     def assertRule(self, cm, rule, *words):
         self.assertEqual({p.rule for p in cm.exception.problems}, {rule}, str(cm.exception))
         for w in words:
@@ -428,14 +436,6 @@ class SmokeTests(_Layout):
         with self.assertRaises(Refused) as cm:
             self.smoke(inputs)
         self.assertRule(cm, "MM-38", "23.1", "22.5")
-
-    def owner_file(self, text: str):
-        """Point the host file at a temporary TOML for this test (the owner's `gpu_mem_limit_gb`)."""
-        path = self.tmp / "host.toml"
-        path.write_text(text, encoding="utf-8")
-        p = mock.patch.dict(os.environ, {"GATEDTRAIN_HOST_CONFIG": str(path)})
-        p.start()
-        self.addCleanup(p.stop)
 
     def test_smoke_memory_bound_is_the_owners(self):
         """The host file's `gpu_mem_limit_gb` is the bound; the record names it."""

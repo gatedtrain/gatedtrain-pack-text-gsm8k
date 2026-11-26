@@ -322,7 +322,8 @@ class UpdateLoraShapeTests(unittest.TestCase):
         self.assertEqual(UpdateLora.needs, frozenset({"gpu"}))
         self.assertEqual(UpdateLora.inputs, Train.inputs)
         self.assertEqual(UpdateLora.outputs, {"model": SCHEMA_MODEL_REF})
-        self.assertEqual(UpdateLora.params, frozenset({"image", "runtime_dir", "python_dir", "profile"}))
+        # As `gsm8k_train`: the GPU architecture is the owner's param; the memory bound is the smoke stage's alone.
+        self.assertEqual(UpdateLora.params, frozenset({"image", "runtime_dir", "python_dir", "cuda_arch", "profile"}))
         self.assertNotIn("base_model_dir", UpdateLora.params)
 
 
@@ -455,6 +456,34 @@ class UpdateLoraTests(LoraLayout):
             self.update(inputs)
         self.assertRule(cm, "AN-22", stages.LORA_MERGED_DIR, "o+r")
 
+    def test_refuses_a_smoke_judged_under_a_bound_the_owner_no_longer_allows(self):
+        """As `gsm8k_train` (0.3.1): the smoke record's memory bound must still be one the owner's host file allows."""
+        self.owner_file("gpu_mem_limit_gb = 31.5\n")
+        self.peak_gb = 25.0
+        inputs = self.ready()
+        n = len(self.job_ids())
+        self.owner_file("gpu_mem_limit_gb = 24.0\n")                     # lowered between smoke and update
+        for run in (lambda: UpdateLora().plan(self.ctx("update_lora", inputs, self.params, gpu=True, planning=True)),
+                    lambda: self.update(inputs)):
+            with self.assertRaises(Refused) as cm:
+                run()
+            self.assertRule(cm, "MM-38", "no longer allows")
+        self.assertEqual(len(self.job_ids()), n)
+        self.owner_file("gpu_mem_limit_gb = 31.5\n")
+        self.update(inputs)                                               # restored: the same record is accepted
+
+    def test_cuda_arch_is_the_owners_param(self):
+        """`cuda_arch` reaches the LoRA job's environment as `TORCH_CUDA_ARCH_LIST`, as for `gsm8k_train` (0.3.1)."""
+        inputs = self.ready()
+        self.update(inputs)
+        before = set(self.job_ids())
+        rec = json.loads((self.proj.root / "jobs" / self.job_ids()[-1] / "job.json").read_text())
+        self.assertNotIn("TORCH_CUDA_ARCH_LIST", rec["job"]["env"])
+        self.update(inputs, {"cuda_arch": "9.0"})
+        [other] = [j for j in self.job_ids() if j not in before]
+        rec = json.loads((self.proj.root / "jobs" / other / "job.json").read_text())
+        self.assertIn("TORCH_CUDA_ARCH_LIST", rec["job"]["env"])
+
     def test_base_changed_refused(self):
         inputs = self.ready()
         base = self.proj.read_artifact(inputs["base"])
@@ -481,7 +510,8 @@ class SmokeProfileTests(LoraLayout):
         self.rt.handlers[IMAGE] = play
 
     def test_profiles(self):
-        self.assertEqual(Smoke.params, frozenset({"image", "runtime_dir", "python_dir", "profile"}))
+        self.assertEqual(Smoke.params, frozenset({"image", "runtime_dir", "python_dir", "cuda_arch", "memory_limit_gb",
+                                                  "profile"}))
         self.assertEqual(stages.SMOKE_PROFILES, ("smoke", "lora_smoke"))
         self.assertEqual({p: stages.smoke_profile_for(p) for p in job.PROFILES},
                          {"smoke": "smoke", "full": "smoke", "lora_smoke": "lora_smoke", "lora_full": "lora_smoke"})

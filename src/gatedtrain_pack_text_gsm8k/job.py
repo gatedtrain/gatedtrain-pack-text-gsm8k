@@ -210,8 +210,7 @@ def train_job(*, profile: str, image: str, python_dir: Path, inputs_dir: Path, b
     sets `TORCH_CUDA_ARCH_LIST` (left out when None); ValueError when it is not a list of compute capabilities."""
     if profile not in PROFILES:
         raise ValueError(f"profile {profile!r} is not one of {', '.join(PROFILES)}")
-    if cuda_arch is not None and not valid_cuda_arch(cuda_arch):
-        raise ValueError(f"cuda_arch {cuda_arch!r} is not a list of compute capabilities such as '8.9'")
+    env = _env(cuda_arch)
     runtime = check_runtime(runtime_dir)
     python, inputs = Path(python_dir), Path(inputs_dir)
     venv = f"{runtime}/.venv"             # the interpreter's venv; the mount is the runtime directory holding it
@@ -228,7 +227,7 @@ def train_job(*, profile: str, image: str, python_dir: Path, inputs_dir: Path, b
         framework=dict(FRAMEWORK),
         argv=(f"{venv}/bin/python", "/inputs/train_grpo.py", "--profile", script_profile, "--out", "/out",
               "--seed", str(seed)) + lora_argv,
-        env={**ENV, **({"TORCH_CUDA_ARCH_LIST": cuda_arch} if cuda_arch is not None else {})},
+        env=env,
         mounts=(Mount(runtime, runtime), Mount(str(python), str(python)),
                 Mount(str(inputs / "train.jsonl"), "/inputs/train.jsonl"),
                 Mount(str(inputs / "prompt.txt"), "/inputs/prompt.txt"),
@@ -247,6 +246,16 @@ def train_job(*, profile: str, image: str, python_dir: Path, inputs_dir: Path, b
     return _counted(job)
 
 
+def _env(cuda_arch: str | None) -> dict[str, str]:
+    """A job's environment: `ENV`, plus `TORCH_CUDA_ARCH_LIST` when the owner's `cuda_arch` is given. ValueError when
+    `cuda_arch` is not a list of compute capabilities."""
+    if cuda_arch is None:
+        return dict(ENV)
+    if not valid_cuda_arch(cuda_arch):
+        raise ValueError(f"cuda_arch {cuda_arch!r} is not a list of compute capabilities such as '8.9'")
+    return {**ENV, "TORCH_CUDA_ARCH_LIST": cuda_arch}
+
+
 def _counted(job: Job) -> Job:
     """`job`, or Refused (TXT-4) when its read-only inputs hold more entries than the job key's limit."""
     limit = backend.MAX_INPUT_ENTRIES
@@ -260,14 +269,15 @@ def _counted(job: Job) -> Job:
 
 
 def generate_job(*, image: str, python_dir: Path, inputs_dir: Path, model_dir: Path, seed: int, gpu_hours_est: float,
-                 time_limit_s: int, runtime_dir: Path | None = None) -> Job:
+                 time_limit_s: int, runtime_dir: Path | None = None, cuda_arch: str | None = None) -> Job:
     """The dev-set generation job (`gsm8k_find_weaknesses`): the pack's batch generator `generate_vllm.py`, the script
     the keeper runs for the sealed evaluation, on the model in `model_dir`, with the training runtime's venv (the same
     vLLM, transformers and torch pins as the keeper's eval venv) in the same image and under the same launch rules as
     the training job: inputs read-only, /out the only writable mount, /tmp a tmpfs, no network. `inputs_dir` holds
     `items.jsonl` and `sampler.json` (the keeper's formats, `gatedtrain.ainative.batch`) and `generate_vllm.py`; the
     output is `/out/predictions.jsonl`. `seed` is the one sampling seed, also recorded as the job's seed. Refused
-    (TXT-4) as `train_job`."""
+    (TXT-4) as `train_job`; `cuda_arch` as `train_job`'s."""
+    env = _env(cuda_arch)
     runtime = check_runtime(runtime_dir)
     python, inputs = Path(python_dir), Path(inputs_dir)
     venv = f"{runtime}/.venv"
@@ -278,7 +288,7 @@ def generate_job(*, image: str, python_dir: Path, inputs_dir: Path, model_dir: P
         framework=dict(FRAMEWORK),
         argv=(f"{venv}/bin/python", "/inputs/generate_vllm.py", "--items", "/inputs/items.jsonl",
               "--sampler", "/inputs/sampler.json", "--model", "/inputs/model", "--out", "/out"),
-        env=dict(ENV),
+        env=env,
         mounts=(Mount(runtime, runtime), Mount(str(python), str(python)),
                 Mount(str(inputs / "items.jsonl"), "/inputs/items.jsonl"),
                 Mount(str(inputs / "sampler.json"), "/inputs/sampler.json"),

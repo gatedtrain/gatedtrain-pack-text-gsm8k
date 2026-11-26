@@ -43,6 +43,15 @@ class SharedWithGatedtrain(unittest.TestCase):
     def test_the_memory_bound_is_gatedtrains(self) -> None:
         self.assertEqual(stages.MEMORY_LIMIT_GB, GPU_MEM_LIMIT_GB)
 
+    def test_the_dev_job_time_limit_is_gatedtrains_default(self) -> None:
+        """The campaign's dev generation job keeps the keeper's limit for one generator container: imported from
+        gatedtrain, not a second literal."""
+        [value] = [node.value for node in ast.parse((PACKAGE / "stages.py").read_text()).body
+                   if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "DEV_TIME_LIMIT_S"
+                                                           for t in node.targets)]
+        self.assertEqual(ast.unparse(value), "DEFAULT_TIME_LIMIT_S")
+        self.assertEqual(stages.DEV_TIME_LIMIT_S, DEFAULT_TIME_LIMIT_S)
+
 
 class SharedWithTheTrainingScript(unittest.TestCase):
     """train_grpo.py runs in the job's container and cannot import the pack; the pack's copies are checked here."""
