@@ -468,7 +468,10 @@ def build_config(s: dict, out: Path, dry_run: bool = False):
         epsilon=s["epsilon"],
         loss_type="dapo",                # token-level normalisation, as NeMo RL token_level_loss: true
         scale_rewards="group",           # per-prompt std, as NeMo RL normalize_rewards: true
-        mask_truncated_completions=False,  # NeMo RL overlong_filtering: false (G-20)
+        # pack: begin
+        # The recipe's comment on the next line named an internal issue id; the setting is the recipe's.
+        mask_truncated_completions=False,  # NeMo RL overlong_filtering: false
+        # pack: end
         temperature=s["temperature"],
         top_p=s["top_p"],
         top_k=0,

@@ -104,8 +104,8 @@ Known limits of this release:
   merge, the keeper's inference on the merged model, the close). The sampled generator itself ran on that GPU in
   generator-level probes, not through the keeper: a throughput probe (the base model, four seeds over 200 items),
   validation runs of 1,595 items under four seeds (the base model twice, in two containers, and the dry run's trained
-  round-1 candidate once: 156.6 s, 0.0217 s per generation, 1.44 times the base model's pace, with 147 answers stopped
-  at the 1,024-token cap) and the letter-prompt compliance probes, where the letter prompt was measured under the
+  round-1 candidate once: 156.6 s in all, 0.0217 s per generation with start-up excluded, 1.44 times the base model's
+  generation pace, with 147 answers stopped at the 1,024-token cap) and the letter-prompt compliance probes, where the letter prompt was measured under the
   campaign sampler (see [Regression sets](#regression-sets)). The stage `gsm8k_find_weaknesses` ran with the sampled
   sampler on 500 dev rows through the owner's backend: 53 s, 0.01 GPU hours (measured), dev accuracy 0.63. A whole
   sampled campaign is tested on the CPU, with fake containers and a fake vLLM.
@@ -114,8 +114,9 @@ Known limits of this release:
   with `cuda_arch` set it exports `TORCH_CUDA_ARCH_LIST` (new in this release; the stage's GPU run had no `cuda_arch`), while
   the keeper's sealed inference does not set it: the same decoder code, not the same build environment, so dev answers
   can differ from sealed answers by more than the sampling.
-- The LoRA settings (rank 16, alpha 32, all seven projections, learning rate 5e-5) are not measured: common practice
-  as the author recalls it, not tuned for this task.
+- The LoRA settings (rank 16, alpha 32, all seven projections, learning rate 5e-5) are untuned: common practice as
+  the author recalls it. The dry-run campaign ran them once (the LoRA smoke passed and the LoRA update trained an
+  accepted candidate); one run is no tuning.
 - A merged candidate is written in float32, like the full-parameter cut: about 2.4 GB per round for Qwen3-0.6B
   (inferred from the dtype, not measured), and every round's job output must stay on disk while the campaign runs.
 - This release's greedy determinism is not probed: the probe in [Decoding](#decoding) ran the 0.2.0 generator on the
@@ -150,10 +151,12 @@ Known limits:
   Measured (a throughput probe of the generator: base Qwen3-0.6B, one 24 GB GPU, the keeper's container flags): 0.0274 s per sampled generation
   (four seeds over 200 items, 0.021-0.034 s per pass) and 17-19 s of container start-up. Derived, extrapolated from
   200 items: an arm of 1,595 items (the default round MDE 0.05) runs 1,595 x 4 x 0.0274 s, about 175 s, plus about
-  19 s start-up: about 194 s, a sixth of the limit. Measured since, at 1,595 items under four seeds: the base model
-  123.5 s and 113.1 s per run (0.0151 s per generation, start-up included), the dry run's trained round-1 candidate
-  156.6 s (0.0217 s per generation, 1.44 times the base; 147 answers stopped at the 1,024-token cap), well inside the
-  limit. The letter prompt was measured under the campaign sampler too (see [Regression sets](#regression-sets)).
+  19 s start-up: about 194 s, a sixth of the limit. Measured since, at 1,595 items under four seeds (6,380
+  generations, one container per run): the base model 123.5 s and 113.1 s per run (the first: 27.4 s start-up and 96.1 s
+  generating, 0.0151 s per generation, start-up excluded, or 0.0194 s per generation with start-up); the dry run's
+  trained round-1 candidate 156.6 s (17.9 s start-up and 138.7 s generating, 0.0217 s per generation, start-up
+  excluded, 1.44 times the base model's generation pace, or 0.0245 s per generation with start-up; 147 answers
+  stopped at the 1,024-token cap), well inside the limit. The letter prompt was measured under the campaign sampler too (see [Regression sets](#regression-sets)).
 - **Greedy campaigns are limited to small sets.** Earlier, unreleased notes advised greedy campaigns
   with `--round-mde 0.10 --regression-margin 0.10` (399 items per set, derived to fit with a 13 % margin); that
   advice was wrong. Greedy decoding runs one request at a time and every item twice (the registered seed and AN-26's
@@ -162,7 +165,7 @@ Known limits:
   trained, merged float32 candidate ran about 1.8 s per generation (measured, start-up included): its arms took
   972-1,058 s, and the closing regression arm was stopped at 1,211 s while another process used the GPU. A campaign
   with a greedy deployment (this pack's rounds never register one) should keep to about 200 items per set.
-- **GPU hours per round** (none measured for a sampled campaign). The throughput probe's estimate of 0.73 GPU hours a round is derived
+- **GPU hours per round** (no sampled campaign round measured). The throughput probe's estimate of 0.73 GPU hours a round is derived
   from two candidate arms, a dev job of 500 generations, the first LoRA smoke run on a GPU (0.075, measured) and a
   LoRA update (0.54, estimated); recomputed from those parts it is 0.72 without the containers' start-up and 0.74 with it.
   Budgeted with the start-up, the stage's own dev budget and the dry-run campaign's measured training: the S and R candidate arms 0.11

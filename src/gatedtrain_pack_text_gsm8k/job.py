@@ -120,8 +120,8 @@ LORA = {"rank": 16, "alpha": 32,
 # A LoRA profile runs train_grpo.py's profile of the same steps (`script_profile`, also the job's launch profile) with
 # the LoRA flags. Its GPU-hour estimate and time limit are the full-parameter profile's: the per-step shape (32
 # prompts x 8 generations of at most 512 tokens on colocated vLLM) is the same, and the adapter trains fewer weights,
-# so the full-parameter values (the campaign plan records measured full-parameter runs of 0.07 GPU-h for smoke and
-# 0.51 for full, well inside them) should bound it. Measured since, in a dry-run campaign on one 24 GB GPU: the LoRA
+# so the full-parameter values (measured full-parameter runs of 0.07 GPU-h for smoke and 0.51 GPU-h for full, in an
+# earlier end-to-end run of this pack on one 24 GB GPU, well inside them) should bound it. Measured since, in a dry-run campaign on one 24 GB GPU: the LoRA
 # smoke 0.07 GPU-h and the LoRA update 0.56 GPU-h, inside these values.
 LORA_PROFILES = tuple(f"lora_{p}" for p in _FULL_PARAMETER)
 PROFILES = {**_FULL_PARAMETER,

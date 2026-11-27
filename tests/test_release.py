@@ -91,7 +91,8 @@ class ReleaseTests(unittest.TestCase):
                       "about 175 s", "about 194 s", "200 items", "extrapolated", "expected score",
                       "not bitwise reproducible", "AN-26", "about 1,217 s", "wrong", "about 1.8 s",
                       "about 200 items per set", "0.73", "measured", "derived", "--deployment",
-                      "gatedtrain-pack-text-gsm8k-deployment", "letter prompt", "Measured since", "none measured"):
+                      "gatedtrain-pack-text-gsm8k-deployment", "letter prompt", "Measured since",
+                      "(no sampled campaign round measured)"):
             with self.subTest(words=words):
                 self.assertIn(words, notes)
         self.assertNotIn("about 1,060 s", notes)                            # the wrong derivation is gone
@@ -231,7 +232,9 @@ class ReleaseTests(unittest.TestCase):
         texts.append(("EmptyReplay.plan", plan))
         for name, text in texts:
             flat = " ".join(text.split())
-            for pattern in (r"\bG[1-4]\b", r"[Mm]ilestone", r"release candidate", r"this branch"):
+            # work labels (G1-G3, issue ids such as G-20), milestones, and references to unpublished plans
+            for pattern in (r"\bG-?[0-9]+\b", r"[Mm]ilestone", r"release candidate", r"this branch",
+                            r"[Cc]ampaign plan", r"\bthe plan records\b"):
                 with self.subTest(file=name, pattern=pattern):
                     self.assertEqual(re.findall(pattern, flat), [])
 
@@ -276,6 +279,21 @@ class ReleaseTests(unittest.TestCase):
         for words in ("every scorer lookup", "fails to import", "(ValueError)", "journal"):
             with self.subTest(removed=words):
                 self.assertIn(words, notes)
+        # each pace with its basis: generation only (start-up excluded) or the whole container run (start-up included);
+        # 6,380 generations = 1,595 items x 4 seeds (validation runs V1, V2: total, start-up and generation seconds)
+        gens = 1595 * 4
+        for total, startup, basis_gen, basis_all in ((123.5, 27.4, "0.0151 s per generation, start-up excluded",
+                                                      "0.0194 s per generation with start-up"),
+                                                     (156.6, 17.9, "0.0217 s per generation, start-up excluded",
+                                                      "0.0245 s per generation with start-up")):
+            self.assertEqual(f"{(total - startup) / gens:.4f}", basis_gen.split()[0])
+            self.assertEqual(f"{total / gens:.4f}", basis_all.split()[0])
+            for words in (basis_gen, basis_all):
+                with self.subTest(basis=words):
+                    self.assertIn(words, sampled)
+        self.assertNotIn("0.0151 s per generation, start-up included", flat)
+        self.assertNotIn("LoRA settings (rank 16, alpha 32, all seven projections, learning rate 5e-5) are not measured",
+                         flat)
         gpu = section("Settings that depend on the GPU")
         self.assertNotIn("the generator's hash is registered", gpu)
         self.assertIn("signed environment record", gpu)
