@@ -197,8 +197,8 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn(scenario.EVAL_PYTHON_ENV, users[:users.index("Known limits")])
 
     def test_readme_anchors_resolve_and_the_change_sections_are_in_order(self):
-        """Every in-page link names a heading (GitHub's slug); the release sections run 0.4.0, 0.3.1, 0.3.0, 0.2.0, each
-        with its own heading, none marked unreleased."""
+        """Every in-page link names a heading (GitHub's slug); the release sections run 0.4.0, 0.3.2, 0.3.1, 0.3.0,
+        0.2.0, each with its own heading, none marked unreleased; the 0.4.0 notes say they include 0.3.2."""
         import re
         text = (REPO / "README.md").read_text(encoding="utf-8")
         def headings_of(md: str) -> list[str]:
@@ -211,12 +211,17 @@ class ReleaseTests(unittest.TestCase):
         for anchor in re.findall(r"\]\(#([^)]+)\)", text):
             with self.subTest(anchor=anchor):
                 self.assertIn(anchor, slugs)
-        for anchor in ("changes-in-040", "changes-in-031", "changes-in-030", "changes-in-020",
+        for anchor in ("changes-in-040", "changes-in-032", "changes-in-031", "changes-in-030", "changes-in-020",
                        "sampled-campaign-decoding", "campaign-rounds", "regression-sets"):
             self.assertIn(anchor, slugs)
         order = [h for h in headings if h.startswith("Changes")]
-        self.assertEqual(order, ["Changes in 0.4.0", "Changes in 0.3.1", "Changes in 0.3.0", "Changes in 0.2.0"])
+        self.assertEqual(order, ["Changes in 0.4.0", "Changes in 0.3.2", "Changes in 0.3.1", "Changes in 0.3.0",
+                                 "Changes in 0.2.0"])
         self.assertNotIn("Unreleased", text)
+        notes = section(f"Changes in {VERSION}")
+        for words in ("[Changes in 0.3.2](#changes-in-032)", "gatedtrain setup eval-tree", "gatedtrain 0.8 contains"):
+            with self.subTest(includes=words):
+                self.assertIn(words, notes)
 
     def test_public_wording_has_no_private_labels(self):
         """The README, every shipped source file of the package and the empty replay stage's plan text describe what

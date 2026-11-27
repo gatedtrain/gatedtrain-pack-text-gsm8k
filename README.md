@@ -48,8 +48,10 @@ The container gets the sealed questions, never their labels; the keeper scores t
 
 This release adds the stages of gatedtrain's self-rewriting campaigns. It needs gatedtrain 0.8
 (`gatedtrain>=0.8,<0.9`: campaigns and the keeper's chain head). The project pipeline (`pipeline.yaml`) and its stages
-work as in 0.3.1, apart from the generator hash below.
+work as in 0.3.1 and 0.3.2, apart from the generator hash below.
 
+- **Includes 0.3.2** ([Changes in 0.3.2](#changes-in-032)): a same-user keeper's eval tree is built without sudo by the
+  script `gatedtrain setup eval-tree` prints, which gatedtrain 0.8 contains (0.8 includes 0.7.2).
 - **Campaign rounds.** The round pipeline `campaign-round.yaml` (see [Campaign rounds](#campaign-rounds)) and six new
   stages: `gsm8k_split_dev` (a dev set for error analysis, never trained on), `gsm8k_find_weaknesses` (the dev-set
   failure report, one GPU job), `gsm8k_build_targeted_train_set` (a training mix weighted towards the weakest
