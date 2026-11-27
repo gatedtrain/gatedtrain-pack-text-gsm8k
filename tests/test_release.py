@@ -1,4 +1,4 @@
-"""The release candidate 0.4.0 (self-rewriting campaign stages): one version in the package and its metadata, the
+"""Release 0.4.0 (self-rewriting campaign stages): one version in the package and its metadata, the
 gatedtrain range it needs (0.8: campaigns, the keeper's chain head) and the release notes the README must carry."""
 
 import tomllib
@@ -124,8 +124,8 @@ class ReleaseTests(unittest.TestCase):
         arms = 2 * (1595 * len(stages.ROUND_SEEDS) * stages.DEV_SAMPLED_S_PER_GENERATION + 19) / 3600
         self.assertEqual(round(arms, 2), 0.11)
         self.assertEqual(round(0.11 + stages.DEV_GPU_HOURS + 0.07 + 0.56, 2), 0.80)
-        for words in ("0.73", "start-up", "0.11 + 0.06 + 0.07 + 0.56", "about 0.80", "DEV_GPU_HOURS", "measured in G3",
-                      "derived"):
+        for words in ("0.73", "start-up", "0.11 + 0.06 + 0.07 + 0.56", "about 0.80", "DEV_GPU_HOURS",
+                      "measured in the dry-run campaign", "derived"):
             with self.subTest(gpu=words):
                 self.assertIn(words, notes)
         anchor = "#sampled-campaign-decoding"
@@ -170,7 +170,7 @@ class ReleaseTests(unittest.TestCase):
                 "generator hash differs from the 0.1.0 and the 0.2.0 generators", "peft", "rebuild",
                 "--start-model", "exactly the six deployable files",
                 # known limits
-                "replay from the regression sets is not wired", "not yet run on a GPU", "vLLM",
+                "replay from the regression sets is not wired", "No sampled campaign round has run on a GPU", "vLLM",
                 "LoRA settings", "not measured", "2.4 GB", "float32", "greedy determinism", "not probed",
                 "default regression set", "not verified"):
             with self.subTest(words=words):
@@ -194,6 +194,55 @@ class ReleaseTests(unittest.TestCase):
         notes = notes[:notes.index("## ", 3)]
         users = notes[notes.index("Changes for existing users"):]
         self.assertIn(scenario.EVAL_PYTHON_ENV, users[:users.index("Known limits")])
+
+    def test_readme_anchors_resolve_and_the_change_sections_are_in_order(self):
+        """Every in-page link names a heading (GitHub's slug); the release sections run 0.4.0, 0.3.1, 0.3.0, 0.2.0, each
+        with its own heading, none marked unreleased."""
+        import re
+        text = (REPO / "README.md").read_text(encoding="utf-8")
+        headings = re.findall(r"^#{1,6} (.+)$", text, flags=re.M)
+        slugs = {re.sub(r"[^a-z0-9 _-]", "", h.strip().lower()).replace(" ", "-") for h in headings}
+        for anchor in re.findall(r"\]\(#([^)]+)\)", text):
+            with self.subTest(anchor=anchor):
+                self.assertIn(anchor, slugs)
+        for anchor in ("changes-in-040", "changes-in-031", "changes-in-030", "changes-in-020",
+                       "sampled-campaign-decoding", "campaign-rounds", "regression-sets"):
+            self.assertIn(anchor, slugs)
+        order = [h for h in headings if h.startswith("Changes")]
+        self.assertEqual(order, ["Changes in 0.4.0", "Changes in 0.3.1", "Changes in 0.3.0", "Changes in 0.2.0"])
+        self.assertNotIn("Unreleased", text)
+
+    def test_public_wording_has_no_private_labels(self):
+        """The README and the shipped round pipeline describe what was measured in plain words: no work labels (G1-G3,
+        milestones), no 'release candidate' or 'this branch'."""
+        import re
+        header = (REPO / "src" / "gatedtrain_pack_text_gsm8k" / "campaign-round.yaml").read_text(encoding="utf-8")
+        for name, text in (("README.md", (REPO / "README.md").read_text(encoding="utf-8")), ("campaign-round.yaml", header)):
+            flat = " ".join(text.split())
+            for pattern in (r"\bG[1-4]\b", r"[Mm]ilestone", r"release candidate", r"this branch"):
+                with self.subTest(file=name, pattern=pattern):
+                    self.assertEqual(re.findall(pattern, flat), [])
+
+    def test_known_limits_of_the_dev_job_and_the_gpu_runs(self):
+        """The dev job's environment may differ from the keeper's sealed inference (cuda_arch, venv, image); what ran on
+        a GPU is listed (the sampled generator in probes, no sampled campaign round); the memory bound applies to
+        update_lora and the dev job reads the owner's host file."""
+        flat = flat_readme()
+        notes = flat[flat.index(f"## Changes in {VERSION}"):]
+        notes = notes[:notes.index("## ", 3)]
+        for words in ("TORCH_CUDA_ARCH_LIST", "the keeper's sealed inference does not set it",
+                      "not the same build environment", "No sampled campaign round has run on a GPU", "generator-level probes",
+                      "1,595 items"):
+            with self.subTest(notes=words):
+                self.assertIn(words, notes)
+        self.assertNotIn("tested on the CPU only", notes)
+        params = section("The pipeline params")
+        self.assertIn("`check`, `train` and `update_lora` refuse a record whose bound", params)
+        rounds = section("Campaign rounds")
+        for words in ("not the same build environment", "gpu_mem_limit_gb", "malformed"):
+            with self.subTest(rounds=words):
+                self.assertIn(words, rounds)
+        self.assertNotIn("sees the decoder of the sealed tests", rounds)
 
 
 if __name__ == "__main__":

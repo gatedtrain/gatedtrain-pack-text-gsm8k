@@ -13,9 +13,9 @@
 # dev answers with the same sampler and the first seed.
 #
 # Time limit: the keeper stops each arm's container at 1,200 s. A default set of 1,595 items under four seeds takes
-# about 194 s per arm (derived: the G2 pace of 0.0274 s per sampled generation, measured on 200 items of the base
+# about 194 s per arm (derived: the probe pace of 0.0274 s per sampled generation, measured on 200 items of the base
 # model, plus about 19 s start-up). Greedy decoding would not fit: one request at a time and a control pass make 399
-# items about 1,217 s (G2 pace), and a trained model ran about 1.8 s per greedy generation (G3).
+# items about 1,217 s (probe pace), and a trained model ran about 1.8 s per greedy generation (a dry-run campaign).
 #
 # The base is the keeper's chain head (use_chain_head): no param names a base directory. Round 1 starts from the
 # files declared at `campaign create --start-model DIR` (a directory holding exactly the six deployable files);
@@ -26,7 +26,7 @@
 # smoke runs the LoRA smoke profile (MM-38 on the LoRA path, which update_lora requires); update_lora runs lora_full.
 # replay: when it is wired, multiple-choice regression rows (inputs that start with the `[gatedtrain-mc4]` line) must
 # be filtered out or given their own prompt and reward: the training prompt and reward here are the math ones.
-# replay: milestone 1 feeds build_targeted_train_set the empty replay record (empty_replay); replay from the
+# replay: this release feeds build_targeted_train_set the empty replay record (empty_replay); replay from the
 # regression sets' released rows is not wired yet.
 # The report stage of an enrolled round project gets the keeper's signed round result; the keeper runs the round's
 # regression check itself when the round's test passed, so no extra stage is needed.

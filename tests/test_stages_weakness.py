@@ -254,6 +254,19 @@ class FindWeaknessesTests(WeaknessLayout):
             job.generate_job(image=IMAGE, python_dir=self.python, inputs_dir=self.tmp, model_dir=self.tmp, seed=11,
                              gpu_hours_est=0.1, time_limit_s=60, runtime_dir=self.runtime, cuda_arch="89")
 
+    def test_a_malformed_owner_bound_refuses_the_dev_job(self):
+        """The dev job reads the owner's host file like the training stages (the shared job params): a malformed
+        `gpu_mem_limit_gb` refuses its plan before any job, it is not ignored."""
+        self.owner_file("gpu_mem_limit_gb = 0\n")
+        _, _, base = self.base()
+        _, split = self.split(rows_for(200))
+        ctx = self.ctx("find_weaknesses", {"base": base["base"], "dev_set": split["dev_set"]}, self.params, gpu=True,
+                       planning=True)
+        with self.assertRaises(Refused) as cm:
+            FindWeaknesses().plan(ctx)
+        self.assertIn("gpu_mem_limit_gb", str(cm.exception))
+        self.assertEqual(self.job_ids(), [])
+
     def test_failure_report_matches_select_targets(self):
         ctx, out, split = self.weaknesses(rows_for(600))
         report = self.proj.read_artifact(out["failure_report"])

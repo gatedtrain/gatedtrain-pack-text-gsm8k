@@ -66,7 +66,7 @@ class RoundPipelineTests(unittest.TestCase):
         self.assertEqual(r["update_lora"].params, {**JOB_PARAMS, "profile": "lora_full"})
         self.assertEqual(r["update_lora"].inputs["smoke"], "smoke.smoke")
         self.assertEqual(r["find_weaknesses"].params, JOB_PARAMS)
-        # Training rows exclude the dev set; replay is the empty record in milestone 1.
+        # Training rows exclude the dev set; replay is the empty record in this release.
         self.assertEqual(r["build_targeted_train_set"].inputs, {
             "train_rest": "split_dev.train_rest", "failure_report": "find_weaknesses.failure_report",
             "replay": "empty_replay.replay"})
@@ -75,7 +75,7 @@ class RoundPipelineTests(unittest.TestCase):
         for name in ("smoke", "update_lora"):
             self.assertEqual(r[name].inputs["train_set"], "build_targeted_train_set.train_set")
         text = self.path.read_text()
-        for word in ("--pipeline", "milestone 1", "replay"):
+        for word in ("--pipeline", "this release feeds build_targeted_train_set the empty replay record", "replay"):
             self.assertIn(word, text)
 
     def test_find_weaknesses_must_follow_preregister(self):
@@ -105,7 +105,7 @@ class RoundPipelineTests(unittest.TestCase):
     def test_readme_states_replay_is_not_wired(self):
         flat = " ".join((REPO / "README.md").read_text().split())
         self.assertIn("campaign-round.yaml", flat)
-        self.assertIn("replay from the regression sets is not wired in milestone 1", flat)
+        self.assertIn("replay from the regression sets is not wired in this release", flat)
 
     def test_readme_start_model_directory_and_plan_cost(self):
         """The start model directory: exactly the six deployable files, named; the hub download is not one; how to
