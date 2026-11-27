@@ -180,9 +180,23 @@ Known limits:
   `answer_magnitude=ge1000`, 53 rows at 0.585, above `question_len_bucket=long`, 93 rows at 0.559), and ties go by key
   order (`n_numbers=ge5` over `question_len_bucket=long`, same counts). The targets are still among the weaker groups.
 
+## Changes in 0.3.2
+
+Needs gatedtrain 0.7.2 (`gatedtrain>=0.7.2,<0.8`), which adds `gatedtrain setup eval-tree`. No code of the pack
+changed.
+
+- **No sudo for the pack in a same-user keeper.** The keeper's eval tree is built by the user-level script
+  `gatedtrain setup eval-tree` prints, from this pack's `eval-requirements.txt` (see "The keeper's eval tree"); before,
+  only the root script of `gatedtrain setup host` built it. A separate-user keeper still needs that root script.
+- Not changed: the trainer image, the pack's decoding and its other params.
+- Checked on a GPU (one RTX 4090, gatedtrain 0.7.2 from source, same-user keeper, eval tree built by `gatedtrain setup
+  eval-tree`): smoke, train (100 steps), sealed evaluation and gate ran end to end, gate PASS, base 0.6642 to trained
+  0.7794 on 399 sealed items (a single run; the report states "same-user keeper: procedure followed; sealed data not
+  protected from the user's account"). The tree was built by the version of the script before its last review fixes.
+
 ## Changes in 0.3.1
 
-Needs gatedtrain 0.7.1 (`gatedtrain>=0.7.1,<0.8`): it uses the host file's `[packs]` tables, `owner_gpu_mem_limit_gb` and the
+Needs gatedtrain 0.7.1 (`gatedtrain>=0.7.1,<0.8`): it uses the host file's `[packs]` tables, the function `launch.owner_gpu_mem_limit_gb` (it reads the host file's key `gpu_mem_limit_gb`) and the
 keeper's `--eval-python`.
 
 - **GPU facts are the owner's params.** `TORCH_CUDA_ARCH_LIST` is no longer fixed at `8.9` in the job: set `cuda_arch` on
@@ -260,8 +274,12 @@ About 0.64 GPU hours in all (training 0.51 h). Your numbers will differ with oth
   [Quickstart without sudo](https://github.com/gatedtrain/gatedtrain/blob/main/docs/sudo-free-quickstart.md) and
   [AI-native projects](https://github.com/gatedtrain/gatedtrain/blob/main/docs/ai-native.md) guides; `gatedtrain setup
   check` lists what the host must provide).
-- Root, once, to build the keeper's eval tree (`gatedtrain setup host`), and in a separate-user keeper also to install
-  the pack in the keeper's environment. A same-user keeper needs no sudo for the pack itself.
+- A same-user keeper (the default) needs no sudo for the pack: you build the keeper's eval tree yourself with
+  `gatedtrain setup eval-tree` ([the keeper's eval tree](#the-keepers-eval-tree)), and the pack is installed in the
+  environment the keeper runs from. A separate-user keeper needs root, once, for the root-owned eval tree
+  (`gatedtrain setup host`) and to install the pack in the keeper's environment. The host's own prerequisites (rootless
+  Docker, `uidmap`, the NVIDIA driver and CDI specification; `gatedtrain setup check` lists them) need an administrator
+  on a machine that lacks them.
 
 ## Keeper modes
 
@@ -403,12 +421,31 @@ Restart the keeper after installing or upgrading the pack.
 
 ## The keeper's eval tree
 
-The keeper's inference container runs `generate_vllm.py` with the python of a root-owned eval venv. The pack ships the
-inputs for it: `eval-requirements.txt` (hash-pinned, binary wheels only: vllm 0.31.0, transformers 5.17.0,
+The keeper's inference container runs `generate_vllm.py` with the python of an eval venv that the keeper mounts
+read-only. The keeper accepts a tree only when every node and every directory above it is owned by the keeper's own uid
+or by root and writable by no one else. The pack ships the inputs for it: `eval-requirements.txt` (hash-pinned, binary wheels only: vllm 0.31.0, transformers 5.17.0,
 torch 2.13.0 and their locked dependencies, the versions of the runtime lock) and the lock it was exported from
 (`eval/pyproject.toml`, `eval/uv.lock`; the comment in the pyproject says how to regenerate it). Find them in the
-installed package, then print the host setup script and read it before running it as root (`gatedtrain setup host
---help` lists the other flags):
+installed package.
+
+**Same-user keeper (the default, no sudo).** Print the build script, read it, run it as yourself (it needs `uv`), then
+give the keeper the options it prints; the script changes only files under its root, `gatedtrain-keeper-eval` beside
+the keeper's state directory (`--root DIR` changes it):
+
+```sh
+gatedtrain setup eval-tree \
+    --requirements <site-packages>/gatedtrain_pack_text_gsm8k/eval-requirements.txt \
+    --python-version 3.12 > gatedtrain-eval-tree.sh
+sh gatedtrain-eval-tree.sh
+gatedtrain setup keeper --mode same-user --inference-image <image ID> \
+    --eval-tree <root>/python --eval-tree <root>/eval-venv --eval-python <root>/eval-venv/bin/python
+```
+
+The tree is yours, so like the rest of a same-user keeper it is not sealed from your account, and the keeper checks it at
+start only (restart the keeper after any change). A separate-user keeper refuses a tree you own.
+
+**Separate-user keeper (one sudo).** Print the host setup script and read it before running it as root (`gatedtrain setup
+host --help` lists the other flags):
 
 ```sh
 gatedtrain setup host \
