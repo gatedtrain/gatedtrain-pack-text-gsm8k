@@ -88,8 +88,10 @@ work as in 0.3.1, apart from the generator hash below.
 Changes for existing users:
 
 - **`GATEDTRAIN_PACK_TEXT_GSM8K_EVAL_PYTHON` was removed in pack 0.4.0**, as 0.3.1 announced; use the keeper's
-  `--eval-python PATH`. A keeper whose environment still sets the variable (even to an empty value) cannot load the
-  pack: the pack refuses with a message on stderr naming `--eval-python`, and gatedtrain refuses the pack (AN-8).
+  `--eval-python PATH`. In a gatedtrain process whose environment still sets the variable (even to an empty value) the
+  pack's scenario module fails to import, so every scorer lookup in that process is refused, not only this pack's. The
+  pack prints its reason, naming `--eval-python`, on that process's stderr: for a keeper it is in the keeper's log or
+  journal, while a client sees only "AN-8 ... the scenario pack failed to load (ValueError)".
 
 Known limits of this release:
 
@@ -102,11 +104,14 @@ Known limits of this release:
   merge, the keeper's inference on the merged model, the close). The sampled generator itself ran on that GPU in
   generator-level probes, not through the keeper: a throughput probe (the base model, four seeds over 200 items),
   validation runs of 1,595 items under four seeds (the base model twice, in two containers, and the dry run's trained
-  round-1 candidate once) and the letter-prompt compliance probes (see [Regression sets](#regression-sets)). A whole
+  round-1 candidate once: 156.6 s, 0.0217 s per generation, 1.44 times the base model's pace, with 147 answers stopped
+  at the 1,024-token cap) and the letter-prompt compliance probes, where the letter prompt was measured under the
+  campaign sampler (see [Regression sets](#regression-sets)). The stage `gsm8k_find_weaknesses` ran with the sampled
+  sampler on 500 dev rows through the owner's backend: 53 s, 0.01 GPU hours (measured), dev accuracy 0.63. A whole
   sampled campaign is tested on the CPU, with fake containers and a fake vLLM.
 - The dev generation job (`gsm8k_find_weaknesses`) runs the same generator file and sampler as the keeper's sealed
   inference, but in the owner's training runtime venv (the same vLLM, transformers and torch pins) and image, and
-  with `cuda_arch` set it exports `TORCH_CUDA_ARCH_LIST` (new in this release, not run on a GPU for this stage), while
+  with `cuda_arch` set it exports `TORCH_CUDA_ARCH_LIST` (new in this release; the stage's GPU run had no `cuda_arch`), while
   the keeper's sealed inference does not set it: the same decoder code, not the same build environment, so dev answers
   can differ from sealed answers by more than the sampling.
 - The LoRA settings (rank 16, alpha 32, all seven projections, learning rate 5e-5) are not measured: common practice
@@ -145,8 +150,10 @@ Known limits:
   Measured (a throughput probe of the generator: base Qwen3-0.6B, one 24 GB GPU, the keeper's container flags): 0.0274 s per sampled generation
   (four seeds over 200 items, 0.021-0.034 s per pass) and 17-19 s of container start-up. Derived, extrapolated from
   200 items: an arm of 1,595 items (the default round MDE 0.05) runs 1,595 x 4 x 0.0274 s, about 175 s, plus about
-  19 s start-up: about 194 s, a sixth of the limit. A trained model's pace under sampled decoding, and the letter
-  prompt under sampling, are not measured.
+  19 s start-up: about 194 s, a sixth of the limit. Measured since, at 1,595 items under four seeds: the base model
+  123.5 s and 113.1 s per run (0.0151 s per generation, start-up included), the dry run's trained round-1 candidate
+  156.6 s (0.0217 s per generation, 1.44 times the base; 147 answers stopped at the 1,024-token cap), well inside the
+  limit. The letter prompt was measured under the campaign sampler too (see [Regression sets](#regression-sets)).
 - **Greedy campaigns are limited to small sets.** Earlier, unreleased notes advised greedy campaigns
   with `--round-mde 0.10 --regression-margin 0.10` (399 items per set, derived to fit with a 13 % margin); that
   advice was wrong. Greedy decoding runs one request at a time and every item twice (the registered seed and AN-26's
@@ -517,7 +524,8 @@ runs after `preregister`.
   per sampled generation over 200 items and 49 s for the job to start; derived for 500 dev rows: about 63 s. It is
   estimated at 0.06 GPU hours (three times that, for a trained model's longer answers and the pace's spread), limit 20
   minutes (the keeper's own limit for one generator container; a dev job that runs out spends no alpha and is run
-  again). A sampled dev job through the backend is not yet measured.
+  again). Measured: the stage with the sampled sampler on 500 dev rows through the owner's backend took 53 s, 0.01 GPU
+  hours, dev accuracy 0.63.
 - **Smoke on the LoRA path.** `smoke` runs `lora_smoke`, so MM-38 judges the LoRA run; `update_lora` requires a smoke
   PASS of `lora_smoke` (and `gsm8k_train` one of the full-parameter `smoke`), and, like `train`, refuses a smoke record
   whose memory bound the host file's `gpu_mem_limit_gb` no longer allows.
@@ -687,7 +695,8 @@ rootful-access check does not cover sudo, and `rootless = true` in the host file
 The batch generator (`generate_vllm.py`) runs in the keeper's container with `max_model_len=2048`,
 `gpu_memory_utilization=0.85`, bfloat16 and, for greedy decoding, `max_num_seqs=1` with prefix caching off. The training
 script (`train_grpo.py`) uses a vLLM memory share of 0.30 and a micro-batch of 8. They were chosen and probed on one
-24 GB GPU and are part of the pack's code (the generator's hash is registered); they are not settings. `max_num_seqs=1` is
+24 GB GPU and are part of the pack's code (a registration names the generator by pack and name, and the file's
+content enters through the keeper's signed environment record); they are not settings. `max_num_seqs=1` is
 what makes greedy decoding deterministic and must stay.
 
 **Re-probe on another GPU.** On a different GPU, or a different vLLM or driver, run the smoke stage and the greedy

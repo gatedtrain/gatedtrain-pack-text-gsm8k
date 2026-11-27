@@ -67,7 +67,8 @@ DEFAULT_PROMPT = "/inputs/prompt.txt"
 # handles the colocated vLLM itself: before each weight sync it wakes the sleeping engine's weights
 # (trl/generation/vllm_generation.py:489-492), merges the adapter into the policy, pushes the merged weights under
 # vLLM's names and unmerges again (:443-469); with beta 0 there is no reference model (grpo_trainer.py:984-986). That
-# path, PEFT with colocated vLLM in sleep mode, has not been run with this script (the GPU task G1 runs it first).
+# path, PEFT with colocated vLLM in sleep mode, ran with this script on one 24 GB GPU in a dry-run campaign (the
+# 10-step LoRA smoke and a 100-step lora_full run that trained the accepted round-1 candidate).
 # TRL saves a PEFT model's adapter only in checkpoint-<N>/ (transformers trainer.py:3995-4012 saves the unwrapped
 # PeftModel). After the last step `save_lora_outputs` writes the adapter to ADAPTER_DIR (for audit) and the merged
 # full weights, with the tokenizer files, to MERGED_DIR; the stage hands off MERGED_DIR only.

@@ -91,7 +91,7 @@ class ReleaseTests(unittest.TestCase):
                       "about 175 s", "about 194 s", "200 items", "extrapolated", "expected score",
                       "not bitwise reproducible", "AN-26", "about 1,217 s", "wrong", "about 1.8 s",
                       "about 200 items per set", "0.73", "measured", "derived", "--deployment",
-                      "gatedtrain-pack-text-gsm8k-deployment", "letter prompt", "not measured"):
+                      "gatedtrain-pack-text-gsm8k-deployment", "letter prompt", "Measured since", "none measured"):
             with self.subTest(words=words):
                 self.assertIn(words, notes)
         self.assertNotIn("about 1,060 s", notes)                            # the wrong derivation is gone
@@ -200,7 +200,12 @@ class ReleaseTests(unittest.TestCase):
         with its own heading, none marked unreleased."""
         import re
         text = (REPO / "README.md").read_text(encoding="utf-8")
-        headings = re.findall(r"^#{1,6} (.+)$", text, flags=re.M)
+        def headings_of(md: str) -> list[str]:
+            """Markdown headings outside fenced code blocks (a `# ` comment line in a shell block is no heading)."""
+            prose = re.sub(r"^ *```.*?^ *```[^\n]*$", "", md, flags=re.M | re.S)
+            return re.findall(r"^#{1,6} (.+)$", prose, flags=re.M)
+        self.assertEqual(headings_of("## A\n```sh\n# a comment\n```\n  ```\n# indented block\n  ```\n## B\n"), ["A", "B"])
+        headings = headings_of(text)
         slugs = {re.sub(r"[^a-z0-9 _-]", "", h.strip().lower()).replace(" ", "-") for h in headings}
         for anchor in re.findall(r"\]\(#([^)]+)\)", text):
             with self.subTest(anchor=anchor):
@@ -213,11 +218,18 @@ class ReleaseTests(unittest.TestCase):
         self.assertNotIn("Unreleased", text)
 
     def test_public_wording_has_no_private_labels(self):
-        """The README and the shipped round pipeline describe what was measured in plain words: no work labels (G1-G3,
-        milestones), no 'release candidate' or 'this branch'."""
+        """The README, every shipped source file of the package and the empty replay stage's plan text describe what
+        was measured in plain words: no work labels (G1-G3, milestones), no 'release candidate' or 'this branch'."""
         import re
-        header = (REPO / "src" / "gatedtrain_pack_text_gsm8k" / "campaign-round.yaml").read_text(encoding="utf-8")
-        for name, text in (("README.md", (REPO / "README.md").read_text(encoding="utf-8")), ("campaign-round.yaml", header)):
+        from gatedtrain_pack_text_gsm8k import stages
+        package = REPO / "src" / "gatedtrain_pack_text_gsm8k"
+        texts = [("README.md", (REPO / "README.md").read_text(encoding="utf-8"))]
+        texts += [(str(f.relative_to(package)), f.read_text(encoding="utf-8")) for f in sorted(package.rglob("*"))
+                  if f.suffix in (".py", ".yaml", ".toml", ".md") and "__pycache__" not in f.parts]
+        plan = stages.EmptyReplay().plan(None).summary
+        self.assertIn("not wired in this release", plan)
+        texts.append(("EmptyReplay.plan", plan))
+        for name, text in texts:
             flat = " ".join(text.split())
             for pattern in (r"\bG[1-4]\b", r"[Mm]ilestone", r"release candidate", r"this branch"):
                 with self.subTest(file=name, pattern=pattern):
@@ -243,6 +255,30 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(rounds=words):
                 self.assertIn(words, rounds)
         self.assertNotIn("sees the decoder of the sealed tests", rounds)
+
+    def test_readme_states_the_measured_gpu_facts(self):
+        """What ran on a GPU is stated as measured: the trained candidate's sampled pace (1,595 items x 4 seeds, 156.6 s,
+        0.0217 s per generation, 147 answers at the 1,024-token cap), the letter prompt under the campaign sampler, the
+        sampled dev job through the backend (500 rows, 53 s, 0.01 GPU hours); only a sampled campaign round has not run.
+        The removed variable's effect is said as it is; the generator is registered by pack and name."""
+        flat = flat_readme()
+        notes = flat[flat.index(f"## Changes in {VERSION}"):]
+        notes = notes[:notes.index("## ", 3)]
+        sampled = section(SAMPLED_NOTES)
+        for words in ("156.6 s", "0.0217 s per generation", "147", "1,024-token cap", "53 s", "0.01 GPU hours",
+                      "500 dev rows"):
+            with self.subTest(notes=words):
+                self.assertIn(words, notes + sampled)
+        for words in ("A trained model's pace under sampled decoding, and the letter prompt under sampling, are not "
+                      "measured", "A sampled dev job through the backend is not yet measured"):
+            self.assertNotIn(words, flat)
+        self.assertIn("letter prompt was measured under the campaign sampler", notes + sampled)
+        for words in ("every scorer lookup", "fails to import", "(ValueError)", "journal"):
+            with self.subTest(removed=words):
+                self.assertIn(words, notes)
+        gpu = section("Settings that depend on the GPU")
+        self.assertNotIn("the generator's hash is registered", gpu)
+        self.assertIn("signed environment record", gpu)
 
 
 if __name__ == "__main__":

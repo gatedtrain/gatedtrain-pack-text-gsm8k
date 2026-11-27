@@ -8,7 +8,7 @@ training rows and `gsm8k_find_weaknesses` runs the batch generator on it as a GP
 (design 5.8). `gsm8k_update_lora` trains a LoRA adapter on the base as a GPU job and hands off the adapter merged into
 full weights (design 5.7). `gsm8k_use_chain_head` is a campaign round's base: the keeper's chain head, whose bytes it
 finds by name and sha256 in the campaign root (design 5.3); `gsm8k_empty_replay` is the round's replay record, empty in
-milestone 1.
+this release (regression replay is not wired).
 Pack refusals use the rules `TXT-<n>`: TXT-1 training rows, TXT-2 base model, TXT-3 training output,
 TXT-4 job parameters (as job.py), TXT-5 recipe, TXT-6 a campaign round's own inputs (dev split, failure report, the
 chain-head base), TXT-7 targeted training set and replay record; smoke refusals MM-38.
@@ -99,13 +99,16 @@ DEV_SEED = ROUND_SEEDS[0]               # the one seed of the dev generation: th
 MIN_SUPPORT = 20                        # weakness.select_targets defaults (design 5.8)
 TARGETS_K = 2
 # The dev generation runs the round's sampler (ROUND_SAMPLER, sampled) with one seed, DEV_SEED, on the generator's
-# sampled path (vLLM's default batching, the seed passed with each request): the error analysis sees the decoder the
-# sealed tests use. Its GPU estimate, from the G2 probe (2026-11-25, base Qwen3-0.6B, one 24 GB GPU):
+# sampled path (vLLM's default batching, the seed passed with each request): the same generator and sampler as the
+# sealed tests (not the same build environment: README, Campaign rounds). Its GPU estimate, from a throughput probe
+# (2026-11-25, base Qwen3-0.6B, one 24 GB GPU):
 # - measured: 0.0274 s per generation, the mean of four sampled passes over 200 items with the keeper's container
 #   flags (0.021-0.034 s per pass), and 49 s from the dev job's start to the engine being ready (the greedy dev job);
 # - derived: one pass over DEV_CAP items takes 49 + 500 x 0.0274, about 63 s (the pace extrapolated from 200 items);
-# - the estimate is DEV_GPU_MARGIN times that, rounded up to 0.01 h: a trained model answers longer (G3: a merged
-#   candidate ran about 1.4 to 1.5 times the base model's greedy pace) and the pace varies by item set and pass.
+# - the estimate is DEV_GPU_MARGIN times that, rounded up to 0.01 h: a trained model answers longer (in a dry-run
+#   campaign a merged candidate ran about 1.4 to 1.5 times the base model's greedy pace, and 1.44 times its sampled
+#   pace) and the pace varies by item set and pass. Measured since: the stage's sampled job on 500 dev rows took
+#   53 s, 0.01 GPU-h, through the owner's backend.
 # The time limit stays the plan's batch limit, the keeper's own limit for one generator container: gatedtrain's
 # `DEFAULT_TIME_LIMIT_S`, imported as scenario.TIME_LIMIT_S is (a test ties the two): about 19 times the derived time,
 # so a reduction would gain nothing but a failed job on a slow host. A dev job that runs out is a failed job that
@@ -1391,8 +1394,9 @@ class UpdateLora(_JobStage):
     The param `profile` is `lora_full` (default) or `lora_smoke` (job.py PROFILES; the same steps as the recipe's full
     and smoke profiles). The base comes only from the `base` input, never from a param. As for `gsm8k_train`, the
     optional `cuda_arch` sets the job's `TORCH_CUDA_ARCH_LIST`, and the smoke record's memory bound must still be one
-    the owner's host file allows. Not run on a GPU yet: TRL GRPO with a PEFT model on colocated vLLM is the task G1's
-    first run (train_grpo.py, the LoRA comment)."""
+    the owner's host file allows. Ran on one 24 GB GPU in a dry-run campaign (TRL GRPO with a PEFT model on
+    colocated vLLM): the 10-step `lora_smoke` passed MM-38 and `lora_full` trained the round-1 candidate the keeper
+    accepted."""
 
     name = "gsm8k_update_lora"
     inputs = {"base": SCHEMA_MODEL_REF, "train_set": SCHEMA_TRAIN_SET, "recipe": SCHEMA_RECIPE,
@@ -1891,7 +1895,7 @@ class BuildTargetedTrainSet:
 
 class EmptyReplay:
     """The round's replay record with no rows (design 5.6, 5.8 step 6), for `gsm8k_build_targeted_train_set`, whose
-    `replay` input is always wired. Milestone 1 does not wire replay: the keeper gives only counts of a regression
+    `replay` input is always wired. This release does not wire regression replay: the keeper gives only counts of a regression
     set's released rows, not the rows, so the round pipeline feeds this empty record. A replay stage with the same
     output schema takes its place in the pipeline when replay is wired."""
 
@@ -1908,7 +1912,7 @@ class EmptyReplay:
         return {**_meta(SCHEMA_REPLAY), "n": 0, "rows": []}
 
     def plan(self, ctx: StageContext) -> Proposal:
-        return Proposal(self.name, "no replay rows: replay from the regression sets is not wired in milestone 1", {},
+        return Proposal(self.name, "no replay rows: replay from the regression sets is not wired in this release", {},
                         {"gpu_hours": 0.0})
 
     def run(self, ctx: StageContext, decision: dict) -> dict[str, ArtifactRef]:

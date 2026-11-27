@@ -105,8 +105,9 @@ _FULL_PARAMETER = {
     "full": {"gpu_hours_est": adapter.GPU_H_ESTIMATE["full"], "time_limit_s": 14400},
 }
 FULL_PARAMETER_PROFILES = tuple(_FULL_PARAMETER)
-# The LoRA update (stages.UpdateLora, design 5.7). UNMEASURED ASSUMPTIONS, set before any LoRA run of this pack (the
-# GPU task G1 is the first): common LoRA-for-RL settings, recalled, not measured here and not checked against a source.
+# The LoRA update (stages.UpdateLora, design 5.7). UNTUNED ASSUMPTIONS, set before any LoRA run of this pack: common
+# LoRA-for-RL settings, recalled, not tuned here and not checked against a source (a dry-run campaign on one 24 GB
+# GPU ran them: the LoRA smoke passed and lora_full trained an accepted candidate; one run is no tuning).
 # - rank 16: a small adapter (megabytes) that is still far above the rank RL updates are reported to need (rank 1 to 8
 #   is often enough for policy-gradient fine-tuning); alpha 32 = 2 x rank, the usual convention (merge scale 2).
 # - targets: every linear projection of a Qwen3 decoder layer, attention and MLP (transformers 5.17.0
@@ -120,7 +121,8 @@ LORA = {"rank": 16, "alpha": 32,
 # the LoRA flags. Its GPU-hour estimate and time limit are the full-parameter profile's: the per-step shape (32
 # prompts x 8 generations of at most 512 tokens on colocated vLLM) is the same, and the adapter trains fewer weights,
 # so the full-parameter values (the campaign plan records measured full-parameter runs of 0.07 GPU-h for smoke and
-# 0.51 for full, well inside them) should bound it. LoRA time itself is not measured.
+# 0.51 for full, well inside them) should bound it. Measured since, in a dry-run campaign on one 24 GB GPU: the LoRA
+# smoke 0.07 GPU-h and the LoRA update 0.56 GPU-h, inside these values.
 LORA_PROFILES = tuple(f"lora_{p}" for p in _FULL_PARAMETER)
 PROFILES = {**_FULL_PARAMETER,
             **{f"lora_{p}": {**v, "script_profile": p, "lora": LORA} for p, v in _FULL_PARAMETER.items()}}
